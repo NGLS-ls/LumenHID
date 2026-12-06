@@ -1,3 +1,4 @@
+mod audio_reactive;
 mod hid_protocol;
 mod keyboard_engine;
 mod protocols;
@@ -265,6 +266,9 @@ async fn get_safety_status() -> Result<SafetyStatus, String> {
 async fn set_readonly_mode(enabled: bool) -> Result<SafetyStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         safety::set_readonly_mode(enabled);
+        if enabled {
+            protocols::keyboard_rgb::shutdown();
+        }
         let dir = portable_data_dir()?;
         Ok(HardwareSafetyGuard::current_status(&dir))
     })
@@ -934,6 +938,62 @@ async fn rollback_chassis_rgb_config() -> Result<serde_json::Value, String> {
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn get_keyboard_rgb_capabilities(
+) -> Result<protocols::keyboard_rgb::KeyboardRgbCapabilities, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let api = HidApi::new().map_err(|e| format!("Windows 原生 HID 初始化失败: {e}"))?;
+        Ok(protocols::keyboard_rgb::probe_keyboard_rgb_capabilities(&api))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn list_audio_sources() -> Result<Vec<audio_reactive::AudioSourceInfo>, String> {
+    tauri::async_runtime::spawn_blocking(audio_reactive::list_system_audio_sources)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn apply_keyboard_rgb_config(
+    config: protocols::keyboard_rgb::KeyboardRgbConfig,
+) -> Result<protocols::keyboard_rgb::KeyboardRgbDispatchResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if safety::is_readonly_mode() {
+            protocols::keyboard_rgb::shutdown();
+            return Ok(protocols::keyboard_rgb::KeyboardRgbDispatchResult {
+                dispatched_to_hardware: false,
+                audio_reactive_running: false,
+                detail: "全局只读安全模式已开启：已拦截键盘 RGB 写操作并停止律动循环"
+                    .to_string(),
+            });
+        }
+        let api = HidApi::new().map_err(|e| format!("Windows 原生 HID 初始化失败: {e}"))?;
+        let caps = protocols::keyboard_rgb::probe_keyboard_rgb_capabilities(&api);
+        protocols::keyboard_rgb::apply_keyboard_rgb_config(&api, &caps, &config)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reset_keyboard_rgb_default(
+) -> Result<protocols::keyboard_rgb::KeyboardRgbDispatchResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        if safety::is_readonly_mode() {
+            protocols::keyboard_rgb::shutdown();
+            return Err("全局只读安全模式已开启，已拦截键盘 RGB 恢复默认操作".to_string());
+        }
+        let api = HidApi::new().map_err(|e| format!("Windows 原生 HID 初始化失败: {e}"))?;
+        let caps = protocols::keyboard_rgb::probe_keyboard_rgb_capabilities(&api);
+        protocols::keyboard_rgb::reset_keyboard_rgb_default(&api, &caps)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -992,12 +1052,17 @@ pub fn run() {
             apply_chassis_rgb_config,
             reset_chassis_rgb_default,
             rollback_chassis_rgb_config,
+            get_keyboard_rgb_capabilities,
+            list_audio_sources,
+            apply_keyboard_rgb_config,
+            reset_keyboard_rgb_default,
         ])
         .build(tauri::generate_context!())
         .expect("error while building LumenHID Tauri application");
 
     app.run(|_app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            protocols::keyboard_rgb::shutdown();
             keyboard_engine::shutdown();
         }
     });

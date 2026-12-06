@@ -78,7 +78,11 @@ impl HardwareSafetyGuard {
                     | (0x048D, 0x8297 | 0x8950 | 0x5702 | 0x5711)
                     | (0x0414, 0xA100)
                     | (0x26CE, 0x01A2 | 0x01A6)
-            ));
+            ))
+            || (matches!(
+                op_lower.as_str(),
+                "keyboard_rgb_hid_lamparray" | "keyboard_rgb_qmk_via"
+            ) && vid != 0 && vid != 0x258A);
         if !allowed {
             return Err(format!(
                 "设备 0x{vid:04X}:0x{pid:04X} 未列入已验证写协议白名单，已降级为只读保护（{op_desc}）"
@@ -300,6 +304,8 @@ mod tests {
         assert!(HardwareSafetyGuard::check_write_allowed(0x0B05, 0x19AF, "motherboard_argb_apply").is_ok());
         assert!(HardwareSafetyGuard::check_write_allowed(0x0B05, 0x19AF, "firmware_upgrade").is_err());
         assert!(HardwareSafetyGuard::check_write_allowed(0x1462, 0x7C37, "motherboard_argb_apply").is_err());
+        assert!(HardwareSafetyGuard::check_write_allowed(0x258A, 0x0040, "keyboard_rgb_hid_lamparray").is_err());
+        assert!(HardwareSafetyGuard::check_write_allowed(0x3434, 0x0361, "keyboard_rgb_qmk_via").is_ok());
     }
 
     #[test]

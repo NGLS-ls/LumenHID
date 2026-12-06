@@ -79,6 +79,36 @@ export interface MouseConfig {
 
 export type KeyboardLayerId = 'base' | 'fn1' | 'game';
 export type AmbientLightingMode = 'off' | 'static-mist' | 'breathing' | 'reactive';
+export type KeyboardRgbMode =
+  | 'rainbow-wave'
+  | 'static'
+  | 'breathing'
+  | 'cyber-gradient'
+  | 'reactive'
+  | 'audio-reactive'
+  | 'off';
+
+export interface KeyboardRgbPreset {
+  id: string;
+  name: string;
+  description: string;
+  mode: KeyboardRgbMode;
+  primaryColor: string;
+  secondaryColor: string;
+  brightness: number;
+  speed: number;
+}
+
+export interface KeyboardRgbConfig {
+  presetId: string;
+  mode: KeyboardRgbMode;
+  primaryColor: string;
+  secondaryColor: string;
+  brightness: number;
+  speed: number;
+  audioSourceId: string | null;
+  audioSensitivity: number;
+}
 
 export interface KeyCapDef {
   code: string;
@@ -102,6 +132,7 @@ export interface KeyboardConfig {
   softwareDebounceMs?: number;
   lightingMode: AmbientLightingMode;
   lightingBrightness: number; // 0 to 100
+  rgbConfig?: KeyboardRgbConfig;
   layerBindings: Record<KeyboardLayerId, Record<string, KeyBinding>>;
 }
 

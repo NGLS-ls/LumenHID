@@ -5,6 +5,8 @@ import type {
   ChassisLightingPreset,
   KeyCapDef,
   KeyboardConfig,
+  KeyboardRgbConfig,
+  KeyboardRgbPreset,
   MacroDefinition,
   MouseConfig,
 } from '../types/peripheral';
@@ -178,6 +180,90 @@ export const KEYBOARD_75_ROWS: KeyCapDef[][] = [
   ],
 ];
 
+export const BUILTIN_KEYBOARD_RGB_PRESETS: KeyboardRgbPreset[] = [
+  {
+    id: 'kb-rainbow-wave',
+    name: '虹彩波浪流光',
+    description: '标准全键彩虹波浪循环，延续出厂默认灯效基准',
+    mode: 'rainbow-wave',
+    primaryColor: '#2B6B68',
+    secondaryColor: '#38BDF8',
+    brightness: 80,
+    speed: 55,
+  },
+  {
+    id: 'kb-audio-reactive',
+    name: '随系统声音律动',
+    description: '实时采集所选输出/输入音源峰值，键盘随鼓点与人声动态脉冲发光',
+    mode: 'audio-reactive',
+    primaryColor: '#0F766E',
+    secondaryColor: '#38BDF8',
+    brightness: 90,
+    speed: 65,
+  },
+  {
+    id: 'kb-glacier-static',
+    name: '冰川常亮',
+    description: '柔和低对比度冷白/青色常亮背光，适合夜深编码专注',
+    mode: 'static',
+    primaryColor: '#E2E8F0',
+    secondaryColor: '#94A3B8',
+    brightness: 75,
+    speed: 40,
+  },
+  {
+    id: 'kb-teal-breathing',
+    name: '青雾静谧呼吸',
+    description: '标志性微青绿平缓呼吸明暗交替，安静桌面氛围',
+    mode: 'breathing',
+    primaryColor: '#2B6B68',
+    secondaryColor: '#14B8A6',
+    brightness: 80,
+    speed: 45,
+  },
+  {
+    id: 'kb-cyber-gradient',
+    name: '霓虹双色频谱',
+    description: '赛博青至极光紫过渡矩阵，兼顾电竞氛围与视觉辨识',
+    mode: 'cyber-gradient',
+    primaryColor: '#06B6D4',
+    secondaryColor: '#A855F7',
+    brightness: 85,
+    speed: 55,
+  },
+  {
+    id: 'kb-reactive-ripple',
+    name: '单点敲击波纹',
+    description: '每次按键触发键帽微光点亮与渐隐涟漪',
+    mode: 'reactive',
+    primaryColor: '#10B981',
+    secondaryColor: '#38BDF8',
+    brightness: 85,
+    speed: 60,
+  },
+  {
+    id: 'kb-off',
+    name: '暗夜静默熄灯',
+    description: '关闭所有键盘轴下 RGB 背光，延长无线续航',
+    mode: 'off',
+    primaryColor: '#0F172A',
+    secondaryColor: '#0F172A',
+    brightness: 0,
+    speed: 0,
+  },
+];
+
+export const DEFAULT_KEYBOARD_RGB_CONFIG: KeyboardRgbConfig = {
+  presetId: 'kb-rainbow-wave',
+  mode: 'rainbow-wave',
+  primaryColor: '#2B6B68',
+  secondaryColor: '#38BDF8',
+  brightness: 80,
+  speed: 55,
+  audioSourceId: null,
+  audioSensitivity: 75,
+};
+
 export const DEFAULT_KEYBOARD_CONFIG: KeyboardConfig = {
   deviceId: '',
   activeLayer: 'base',
@@ -193,6 +279,7 @@ export const DEFAULT_KEYBOARD_CONFIG: KeyboardConfig = {
   softwareDebounceMs: 0,
   lightingMode: 'static-mist',
   lightingBrightness: 50,
+  rgbConfig: DEFAULT_KEYBOARD_RGB_CONFIG,
   layerBindings: {
     base: {},
     fn1: {},

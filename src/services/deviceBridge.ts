@@ -873,3 +873,68 @@ export async function rollbackChassisRgbConfig(): Promise<
 > {
   return invokeNativeResult<ChassisLightingRollbackResult>('rollback_chassis_rgb_config');
 }
+
+export interface AudioSourceInfo {
+  id: string;
+  name: string;
+  direction: 'output' | 'input' | string;
+  is_default: boolean;
+}
+
+export interface KeyboardRgbCapabilities {
+  available: boolean;
+  keyboard_name: string;
+  protocol: string;
+  vendor_id: string;
+  product_id: string;
+  hid_path: string | null;
+  supports_audio_reactive: boolean;
+  supported_modes: string[];
+  reason: string;
+}
+
+export interface KeyboardRgbDispatchResult {
+  dispatched_to_hardware: boolean;
+  audio_reactive_running: boolean;
+  detail: string;
+}
+
+export async function getKeyboardRgbCapabilities(): Promise<KeyboardRgbCapabilities | null> {
+  if (!isTauriRuntime()) return null;
+  return invokeNativeCommand<KeyboardRgbCapabilities>('get_keyboard_rgb_capabilities');
+}
+
+export async function listAudioSources(): Promise<AudioSourceInfo[]> {
+  if (!isTauriRuntime()) return [];
+  return (await invokeNativeCommand<AudioSourceInfo[]>('list_audio_sources')) ?? [];
+}
+
+export async function applyKeyboardRgbConfig(config: {
+  presetId: string;
+  mode: string;
+  primaryColor: string;
+  secondaryColor: string;
+  brightness: number;
+  speed: number;
+  audioSourceId: string | null;
+  audioSensitivity: number;
+}): Promise<{ ok: true; data: KeyboardRgbDispatchResult } | { ok: false; error: string }> {
+  return invokeNativeResult<KeyboardRgbDispatchResult>('apply_keyboard_rgb_config', {
+    config: {
+      preset_id: config.presetId,
+      mode: config.mode,
+      primary_color: config.primaryColor,
+      secondary_color: config.secondaryColor,
+      brightness: config.brightness,
+      speed: config.speed,
+      audio_source_id: config.audioSourceId,
+      audio_sensitivity: config.audioSensitivity,
+    },
+  });
+}
+
+export async function resetKeyboardRgbDefault(): Promise<
+  { ok: true; data: KeyboardRgbDispatchResult } | { ok: false; error: string }
+> {
+  return invokeNativeResult<KeyboardRgbDispatchResult>('reset_keyboard_rgb_default');
+}

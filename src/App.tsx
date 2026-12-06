@@ -21,6 +21,7 @@ import type {
   ChassisLightingConfig,
   ChassisLightingMode,
   KeyboardConfig,
+  KeyboardRgbConfig,
   MacroDefinition,
   MouseConfig,
   NavSection,
@@ -29,20 +30,24 @@ import type {
 import { parseAndValidateProfile, serializeProfile } from './utils/deviceEngine';
 import {
   applyHeadsetLed,
+  applyKeyboardRgbConfig,
   checkAppUpdate,
   downloadAndApplyUpdate,
   downloadTextFile,
   emergencyResetKeyboardEngine,
   getChassisRgbCapabilities,
   getKeyboardEngineStatus,
+  getKeyboardRgbCapabilities,
   getSafetyStatus,
   getThxStatus,
   getUpdaterSettings,
   isTauriRuntime,
+  listAudioSources,
   loadSavedProfile,
   openExternalUrl,
   refreshNativeBatteries,
   resetChassisRgbDefault,
+  resetKeyboardRgbDefault,
   rollbackAudioConfig,
   rollbackChassisRgbConfig,
   rollbackKeyboardConfig,
@@ -58,8 +63,10 @@ import {
   syncMacrosToEngine,
   syncMouseHardware,
   triggerMacroHardware,
+  type AudioSourceInfo,
   type ChassisRgbCapabilities,
   type KeyboardEngineStatus,
+  type KeyboardRgbCapabilities,
   type SafetyStatus,
   type TelemetryEventPayload,
   type ThxStatus,
@@ -165,6 +172,8 @@ export default function App() {
   const [keyboardEngineStatus, setKeyboardEngineStatus] = useState<KeyboardEngineStatus | null>(
     null
   );
+  const [keyboardRgbCaps, setKeyboardRgbCaps] = useState<KeyboardRgbCapabilities | null>(null);
+  const [audioSources, setAudioSources] = useState<AudioSourceInfo[]>([]);
   const [thxStatus, setThxStatus] = useState<ThxStatus | null>(null);
   const [chassisRgb, setChassisRgb] = useState<ChassisRgbCapabilities | null>(null);
   const [safetyStatus, setSafetyStatus] = useState<SafetyStatus | null>(null);
@@ -212,21 +221,28 @@ export default function App() {
     if (!isTauriRuntime()) return;
     let cancelled = false;
     setScanning(true);
-    void Promise.all([scanNativeWindowsDevices(), getChassisRgbCapabilities()]).then(
-      ([nativeDevs, caps]) => {
-        if (cancelled) return;
-        mergeScannedDevices(nativeDevs);
-        if (caps) {
-          setChassisRgb(caps);
-          if (caps.available) {
-            setLightingConfig((prev) => reconcileLightingHeaders(prev, caps));
-          } else {
-            setActiveSection((sec) => (sec === 'lighting' ? 'devices' : sec));
-          }
+    void Promise.all([
+      scanNativeWindowsDevices(),
+      getChassisRgbCapabilities(),
+      getKeyboardRgbCapabilities(),
+      listAudioSources(),
+    ]).then(([nativeDevs, caps, kbdCaps, srcs]) => {
+      if (cancelled) return;
+      mergeScannedDevices(nativeDevs);
+      if (caps) {
+        setChassisRgb(caps);
+        if (caps.available) {
+          setLightingConfig((prev) => reconcileLightingHeaders(prev, caps));
+        } else {
+          setActiveSection((sec) => (sec === 'lighting' ? 'devices' : sec));
         }
-        setScanning(false);
       }
-    );
+      if (kbdCaps) {
+        setKeyboardRgbCaps(kbdCaps);
+      }
+      setAudioSources(srcs);
+      setScanning(false);
+    });
     return () => {
       cancelled = true;
     };
@@ -483,8 +499,15 @@ export default function App() {
       return;
     }
     setScanning(true);
-    const [found] = await Promise.all([scanNativeWindowsDevices(), refreshChassisRgbCapabilities()]);
+    const [found, kbdCaps, srcs] = await Promise.all([
+      scanNativeWindowsDevices(),
+      getKeyboardRgbCapabilities(),
+      listAudioSources(),
+      refreshChassisRgbCapabilities(),
+    ]);
     mergeScannedDevices(found);
+    if (kbdCaps) setKeyboardRgbCaps(kbdCaps);
+    setAudioSources(srcs);
     setScanning(false);
     showNotice(
       found.length > 0
@@ -680,6 +703,28 @@ export default function App() {
       }
       refreshSafetyStatus();
       showNotice(res.data.detail);
+    });
+  };
+
+  const handleApplyKeyboardRgb = (nextRgb: KeyboardRgbConfig) => {
+    if (!isTauriRuntime()) return;
+    void applyKeyboardRgbConfig(nextRgb).then((res) => {
+      showNotice(res.ok ? res.data.detail : res.error);
+    });
+  };
+
+  const handleResetKeyboardRgbDefault = () => {
+    if (!isTauriRuntime()) return;
+    void resetKeyboardRgbDefault().then((res) => {
+      showNotice(res.ok ? res.data.detail : res.error);
+    });
+  };
+
+  const handleRefreshAudioSources = () => {
+    if (!isTauriRuntime()) return;
+    void listAudioSources().then((srcs) => {
+      setAudioSources(srcs);
+      showNotice(`已刷新 ${srcs.length} 个系统音频输入/输出源`);
     });
   };
 
@@ -904,6 +949,11 @@ export default function App() {
                 config={keyboardConfig}
                 macros={macros}
                 engineStatus={keyboardEngineStatus}
+                rgbCapabilities={keyboardRgbCaps}
+                audioSources={audioSources}
+                onRefreshAudioSources={handleRefreshAudioSources}
+                onApplyRgb={handleApplyKeyboardRgb}
+                onResetRgbDefault={handleResetKeyboardRgbDefault}
                 onChange={handleKeyboardChange}
                 onReset={() => {
                   handleKeyboardChange(DEFAULT_KEYBOARD_CONFIG);

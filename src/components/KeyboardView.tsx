@@ -1,12 +1,29 @@
 import { useState } from 'react';
-import { History, OctagonAlert, Power, RotateCcw, ShieldCheck } from 'lucide-react';
-import { KEYBOARD_75_ROWS } from '../data/seedDevices';
-import type { KeyboardEngineStatus } from '../services/deviceBridge';
+import {
+  History,
+  Music,
+  OctagonAlert,
+  Power,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
+import {
+  BUILTIN_KEYBOARD_RGB_PRESETS,
+  DEFAULT_KEYBOARD_RGB_CONFIG,
+  KEYBOARD_75_ROWS,
+} from '../data/seedDevices';
 import type {
-  AmbientLightingMode,
+  AudioSourceInfo,
+  KeyboardEngineStatus,
+  KeyboardRgbCapabilities,
+} from '../services/deviceBridge';
+import type {
   KeyBinding,
   KeyboardConfig,
   KeyboardLayerId,
+  KeyboardRgbConfig,
   MacroDefinition,
   PeripheralDevice,
 } from '../types/peripheral';
@@ -17,6 +34,11 @@ interface KeyboardViewProps {
   config: KeyboardConfig;
   macros: MacroDefinition[];
   engineStatus?: KeyboardEngineStatus | null;
+  rgbCapabilities?: KeyboardRgbCapabilities | null;
+  audioSources?: AudioSourceInfo[];
+  onRefreshAudioSources?: () => void;
+  onApplyRgb?: (next: KeyboardRgbConfig) => void;
+  onResetRgbDefault?: () => void;
   onChange: (next: KeyboardConfig) => void;
   onReset: () => void;
   onToggleEngine?: (enabled: boolean) => void;
@@ -28,13 +50,6 @@ const LAYERS: { id: KeyboardLayerId; label: string }[] = [
   { id: 'base', label: '默认层 Base' },
   { id: 'fn1', label: '功能层 Fn1' },
   { id: 'game', label: '游戏层 Game' },
-];
-
-const LIGHTING_MODES: { id: AmbientLightingMode; label: string }[] = [
-  { id: 'off', label: '关闭背光' },
-  { id: 'static-mist', label: '雾白常亮' },
-  { id: 'breathing', label: '柔光呼吸' },
-  { id: 'reactive', label: '单点触发' },
 ];
 
 const KEYBOARD_QUICK_REMAPS: KeyBinding[] = [
@@ -54,6 +69,11 @@ export function KeyboardView({
   config,
   macros,
   engineStatus,
+  rgbCapabilities,
+  audioSources = [],
+  onRefreshAudioSources,
+  onApplyRgb,
+  onResetRgbDefault,
   onChange,
   onReset,
   onToggleEngine,
@@ -61,6 +81,13 @@ export function KeyboardView({
   onRollback,
 }: KeyboardViewProps) {
   const [selectedKeyCode, setSelectedKeyCode] = useState<string>('CapsLock');
+  const rgbCfg = config.rgbConfig ?? DEFAULT_KEYBOARD_RGB_CONFIG;
+
+  const updateRgbConfig = (patch: Partial<KeyboardRgbConfig>) => {
+    const nextRgb: KeyboardRgbConfig = { ...rgbCfg, ...patch };
+    onChange({ ...config, rgbConfig: nextRgb });
+    onApplyRgb?.(nextRgb);
+  };
 
   const currentLayerMap = config.layerBindings[config.activeLayer] ?? {};
   const selectedKeyDef =
@@ -514,7 +541,7 @@ export function KeyboardView({
         </section>
 
         <section className="rounded-2xl border border-[#E5E9EE] bg-white p-6 lg:col-span-5 space-y-5">
-          <h2 className="text-sm font-semibold text-[#181C20]">竞技辅助与柔和背光</h2>
+          <h2 className="text-sm font-semibold text-[#181C20]">竞技辅助与防抖控制</h2>
 
           <div className="space-y-2.5">
             {[
@@ -587,46 +614,232 @@ export function KeyboardView({
             />
           </div>
 
-          <div className="border-t border-[#EEF1F4] pt-4 space-y-3">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-[#181C20]">极简氛围背光</span>
-              <span className="font-mono tabular-nums text-[#586370]">
-                亮度 {config.lightingMode === 'off' ? 0 : config.lightingBrightness}%
-              </span>
+          {!rgbCapabilities?.available && rgbCapabilities?.reason && (
+            <div className="border-t border-[#EEF1F4] pt-4">
+              <div className="rounded-xl border border-[#E5E9EE] bg-[#FAFBFD] px-3.5 py-2.5 text-[11px] leading-relaxed text-[#586370]">
+                <span className="font-medium text-[#181C20]">RGB 灯效探测：</span>
+                {rgbCapabilities.reason}
+              </div>
             </div>
-            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-              {LIGHTING_MODES.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => onChange({ ...config, lightingMode: m.id })}
-                  className={`rounded-lg py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                    config.lightingMode === m.id
-                      ? 'bg-[#181C20] text-white'
-                      : 'bg-[#F4F6F8] text-[#586370] hover:bg-[#E5E9EE]'
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
-            {config.lightingMode !== 'off' && (
-              <input
-                type="range"
-                aria-label="背光亮度"
-                min={5}
-                max={100}
-                step={5}
-                value={config.lightingBrightness}
-                onChange={(e) =>
-                  onChange({ ...config, lightingBrightness: Number(e.target.value) })
-                }
-                className="lumen-slider w-full"
-              />
-            )}
-          </div>
+          )}
         </section>
       </div>
+
+      {/* Conditional Keyboard RGB Section: shown ONLY when physical keyboard exposes LampArray / QMK VIA */}
+      {rgbCapabilities?.available && (
+        <section className="rounded-2xl border border-[#C4DCD9] bg-white p-6 space-y-5">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#EBF3F2] text-[#2B6B68]">
+                <Sparkles className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-[#181C20]">键盘 RGB 灯效与音频律动</h2>
+                  <span className="rounded-md bg-[#EBF3F2] px-2 py-0.5 font-mono text-[11px] font-medium text-[#1D4E4C]">
+                    {rgbCapabilities.protocol} · {rgbCapabilities.vendor_id}:{rgbCapabilities.product_id}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-[#586370]">{rgbCapabilities.reason}</p>
+              </div>
+            </div>
+
+            {onResetRgbDefault && (
+              <button
+                type="button"
+                onClick={onResetRgbDefault}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#2B6B68] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#215452] transition-colors whitespace-nowrap"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>一键恢复出厂灯效</span>
+              </button>
+            )}
+          </div>
+
+          {/* 7 Built-in Keyboard RGB Presets */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {BUILTIN_KEYBOARD_RGB_PRESETS.map((preset) => {
+              const active = rgbCfg.presetId === preset.id;
+              const swatch =
+                preset.mode === 'rainbow-wave'
+                  ? 'linear-gradient(135deg, #F43F5E, #10B981, #38BDF8, #A855F7)'
+                  : preset.mode === 'audio-reactive' || preset.mode === 'cyber-gradient'
+                    ? `linear-gradient(135deg, ${preset.primaryColor}, ${preset.secondaryColor})`
+                    : preset.primaryColor;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() =>
+                    updateRgbConfig({
+                      presetId: preset.id,
+                      mode: preset.mode,
+                      primaryColor: preset.primaryColor,
+                      secondaryColor: preset.secondaryColor,
+                      brightness: preset.brightness,
+                      speed: preset.speed,
+                    })
+                  }
+                  className={`flex flex-col justify-between rounded-xl border p-3.5 text-left transition-all ${
+                    active
+                      ? 'border-[#2B6B68] bg-[#EBF3F2]/60 ring-1 ring-[#2B6B68]'
+                      : 'border-[#E5E9EE] bg-[#FAFBFD] hover:border-[#CBD3DC] hover:bg-white'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-[#181C20]">
+                      {preset.mode === 'audio-reactive' && (
+                        <Music className="h-3.5 w-3.5 text-[#2B6B68]" />
+                      )}
+                      {preset.name}
+                    </span>
+                    <span
+                      className="h-4 w-4 shrink-0 rounded-full border border-black/10"
+                      style={{ background: swatch }}
+                    />
+                  </div>
+                  <p className="mt-2 text-[11px] leading-relaxed text-[#586370]">
+                    {preset.description}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Audio Source Picker for Sound Reactive Mode */}
+          {rgbCfg.mode === 'audio-reactive' && (
+            <div className="rounded-xl border border-[#C4DCD9] bg-[#F4F8F7] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#1D4E4C]">
+                  <Music className="h-4 w-4" />
+                  <span>随系统声音律动 · 主动选择监听音源</span>
+                </div>
+                {onRefreshAudioSources && (
+                  <button
+                    type="button"
+                    onClick={onRefreshAudioSources}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#C4DCD9] bg-white px-2.5 py-1 text-[11px] font-medium text-[#1D4E4C] hover:bg-[#EBF3F2]"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>刷新音源列表</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 items-center">
+                <div className="sm:col-span-7">
+                  <label htmlFor="kb-audio-source" className="mb-1 block text-[11px] text-[#586370]">
+                    选择系统输出或麦克风音源
+                  </label>
+                  <select
+                    id="kb-audio-source"
+                    value={rgbCfg.audioSourceId ?? ''}
+                    onChange={(e) =>
+                      updateRgbConfig({ audioSourceId: e.target.value || null })
+                    }
+                    className="w-full rounded-lg border border-[#C4DCD9] bg-white px-3 py-2 text-xs text-[#181C20] focus:border-[#2B6B68] focus:outline-none"
+                  >
+                    <option value="">跟随 Windows 默认播放设备（推荐）</option>
+                    {audioSources.map((src) => (
+                      <option key={src.id} value={src.id}>
+                        [{src.direction === 'output' ? '输出' : '输入'}] {src.name}
+                        {src.is_default ? '（默认）' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-5">
+                  <div className="mb-1 flex items-center justify-between text-[11px]">
+                    <span className="text-[#586370]">律动灵敏度</span>
+                    <span className="font-mono font-medium text-[#1D4E4C]">
+                      {rgbCfg.audioSensitivity}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={20}
+                    max={100}
+                    step={5}
+                    value={rgbCfg.audioSensitivity}
+                    onChange={(e) =>
+                      updateRgbConfig({ audioSensitivity: Number(e.target.value) })
+                    }
+                    className="lumen-slider w-full"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Colors, Brightness & Speed */}
+          <div className="grid grid-cols-1 gap-4 border-t border-[#EEF1F4] pt-4 sm:grid-cols-4">
+            <div className="flex items-center justify-between rounded-xl border border-[#E5E9EE] px-3 py-2">
+              <span className="text-xs text-[#181C20]">
+                {rgbCfg.mode === 'audio-reactive' ? '低电平底色' : '主灯效色'}
+              </span>
+              <input
+                type="color"
+                value={rgbCfg.primaryColor}
+                onChange={(e) =>
+                  updateRgbConfig({ presetId: 'custom', primaryColor: e.target.value })
+                }
+                className="h-7 w-8 cursor-pointer rounded border border-[#E5E9EE] bg-white p-0.5"
+              />
+            </div>
+
+            <div className="flex items-center justify-between rounded-xl border border-[#E5E9EE] px-3 py-2">
+              <span className="text-xs text-[#181C20]">
+                {rgbCfg.mode === 'audio-reactive' ? '峰值律动色' : '辅助渐变色'}
+              </span>
+              <input
+                type="color"
+                value={rgbCfg.secondaryColor}
+                onChange={(e) =>
+                  updateRgbConfig({ presetId: 'custom', secondaryColor: e.target.value })
+                }
+                className="h-7 w-8 cursor-pointer rounded border border-[#E5E9EE] bg-white p-0.5"
+              />
+            </div>
+
+            <div className="rounded-xl border border-[#E5E9EE] px-3 py-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[#586370]">背光亮度</span>
+                <span className="font-mono text-[#2B6B68]">{rgbCfg.brightness}%</span>
+              </div>
+              <input
+                type="range"
+                min={10}
+                max={100}
+                step={5}
+                value={rgbCfg.brightness}
+                onChange={(e) =>
+                  updateRgbConfig({ presetId: 'custom', brightness: Number(e.target.value) })
+                }
+                className="lumen-slider mt-1 w-full"
+              />
+            </div>
+
+            <div className="rounded-xl border border-[#E5E9EE] px-3 py-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[#586370]">动画速率</span>
+                <span className="font-mono text-[#586370]">{rgbCfg.speed}%</span>
+              </div>
+              <input
+                type="range"
+                min={10}
+                max={100}
+                step={5}
+                value={rgbCfg.speed}
+                onChange={(e) =>
+                  updateRgbConfig({ presetId: 'custom', speed: Number(e.target.value) })
+                }
+                className="lumen-slider mt-1 w-full"
+              />
+            </div>
+          </div>
+        </section>
+      )}
     </div>
   );
 }
