@@ -55,6 +55,7 @@ import {
   rollbackKeyboardConfig,
   rollbackMouseConfig,
   saveProfileSnapshot,
+  saveTaskbarHubSettings,
   saveUpdaterSettings,
   scanNativeWindowsDevices,
   setKeyboardEngineEnabled,
@@ -630,8 +631,39 @@ export default function App() {
       setHubSettings(res.data);
       showNotice(
         res.data.enabled
-          ? '已添加至任务栏 Hub（显示最低电量外设图标与百分比）'
-          : '已关闭任务栏电量胶囊'
+          ? res.data.display_mode === 'capsule'
+            ? '已开启任务栏悬浮胶囊（全屏时自动隐藏）'
+            : '已添加到 Windows 原生系统托盘（可从托盘拖出永久常驻，零页签遮挡）'
+          : '已关闭任务栏电量驻留'
+      );
+    });
+  };
+
+  const handleChangeHubDisplayMode = (mode: 'tray' | 'capsule') => {
+    if (!isTauriRuntime()) {
+      showNotice('桌面便携版 EXE 支持切换原生系统托盘或悬浮胶囊样式');
+      return;
+    }
+    const base: TaskbarHubSettings = hubSettings ?? {
+      enabled: true,
+      display_mode: mode,
+      strategy: 'lowest',
+      refresh_interval_secs: 30,
+      keep_running_on_close: true,
+      auto_start: false,
+      offset_right_px: 220,
+      theme: 'auto',
+    };
+    void saveTaskbarHubSettings({ ...base, enabled: true, display_mode: mode }).then((res) => {
+      if (!res.ok) {
+        showNotice(res.error);
+        return;
+      }
+      setHubSettings(res.data);
+      showNotice(
+        res.data.display_mode === 'tray'
+          ? '已切换为原生系统托盘徽章（零页签遮挡，全屏原生隐藏）'
+          : '已切换为任务栏悬浮胶囊（全屏自动隐藏）'
       );
     });
   };
@@ -941,10 +973,20 @@ export default function App() {
                   ? 'border-[#2B6B68] bg-[#EBF3F2] text-[#1D4E4C] hover:bg-[#DCEBE9]'
                   : 'border-[#DCE5E4] bg-white text-[#586370] hover:bg-[#F0F3F6] hover:text-[#181C20]'
               }`}
-              title="在 Windows 任务栏右下角常驻外设电量胶囊"
+              title={
+                hubSettings?.display_mode === 'capsule'
+                  ? '以悬浮胶囊驻留任务栏（全屏自动隐藏）'
+                  : '以原生系统托盘数字徽章驻留右下角（零页签遮挡）'
+              }
             >
               <BatteryCharging className="h-3.5 w-3.5 text-[#2B6B68]" />
-              <span>{hubSettings?.enabled ? '已驻留任务栏' : '添加到任务栏 Hub'}</span>
+              <span>
+                {hubSettings?.enabled
+                  ? hubSettings.display_mode === 'capsule'
+                    ? '已驻留悬浮胶囊'
+                    : '已驻留系统托盘'
+                  : '添加到任务栏 Hub'}
+              </span>
             </button>
 
             <button
@@ -1001,6 +1043,7 @@ export default function App() {
                 onToggleReadonlyMode={handleToggleReadonlyMode}
                 onEmergencyStopKeyboard={handleEmergencyStopKeyboard}
                 onToggleTaskbarHub={handleToggleTaskbarHub}
+                onChangeHubDisplayMode={handleChangeHubDisplayMode}
               />
             )}
 

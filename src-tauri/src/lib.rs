@@ -45,6 +45,7 @@ fn active_chassis_rgb_cfg_lock() -> &'static Mutex<Option<serde_json::Value>> {
 
 fn make_telemetry_callback(app: tauri::AppHandle) -> TelemetryCallback {
     Arc::new(move |payload: TelemetryEvent| {
+        taskbar_hub::update_tray_from_telemetry(&app, &payload);
         if let Ok(json) = serde_json::to_string(&payload) {
             let js = format!(
                 "window.dispatchEvent(new CustomEvent('lumen-telemetry', {{ detail: {json} }}));"
@@ -295,8 +296,10 @@ async fn scan_devices(app: tauri::AppHandle) -> Result<Vec<DiscoveredPeripheral>
     tauri::async_runtime::spawn_blocking(move || {
         let bt_devices = query_windows_bluetooth_devices();
         let api = HidApi::new().map_err(|e| format!("Windows 原生 HID 初始化失败: {e}"))?;
-        let cb = make_telemetry_callback(app);
-        Ok(aggregate_real_peripherals(&api, &bt_devices, Some(&cb)))
+        let cb = make_telemetry_callback(app.clone());
+        let devices = aggregate_real_peripherals(&api, &bt_devices, Some(&cb));
+        taskbar_hub::update_tray_from_discovered(&app, &devices);
+        Ok(devices)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -309,8 +312,9 @@ async fn refresh_device_battery(app: tauri::AppHandle) -> Result<Vec<BatterySnap
     tauri::async_runtime::spawn_blocking(move || {
         let bt_devices = query_windows_bluetooth_devices();
         let api = HidApi::new().map_err(|e| e.to_string())?;
-        let cb = make_telemetry_callback(app);
+        let cb = make_telemetry_callback(app.clone());
         let devices = aggregate_real_peripherals(&api, &bt_devices, Some(&cb));
+        taskbar_hub::update_tray_from_discovered(&app, &devices);
         Ok(devices
             .into_iter()
             .map(|d| BatterySnapshot {
@@ -1021,12 +1025,7 @@ async fn save_taskbar_hub_settings(
     .await
     .map_err(|e| e.to_string())??;
 
-    if saved.enabled {
-        taskbar_hub::ensure_hub_window(&app, &saved)?;
-        taskbar_hub::refresh_hub_geometry_if_open(&app, &saved);
-    } else {
-        taskbar_hub::close_hub_window(&app);
-    }
+    taskbar_hub::sync_hub_presentation(&app, &saved)?;
     taskbar_hub::broadcast_settings(&app, &saved);
     Ok(saved)
 }
@@ -1045,11 +1044,7 @@ async fn set_taskbar_hub_enabled(
     .await
     .map_err(|e| e.to_string())??;
 
-    if saved.enabled {
-        taskbar_hub::ensure_hub_window(&app, &saved)?;
-    } else {
-        taskbar_hub::close_hub_window(&app);
-    }
+    taskbar_hub::sync_hub_presentation(&app, &saved)?;
     taskbar_hub::broadcast_settings(&app, &saved);
     Ok(saved)
 }
@@ -1061,6 +1056,17 @@ async fn set_taskbar_hub_expanded(
     panel_height: Option<u32>,
 ) -> Result<bool, String> {
     taskbar_hub::set_hub_expanded(&app, expanded, panel_height)
+}
+
+#[tauri::command]
+async fn update_tray_battery_summary(
+    app: tauri::AppHandle,
+    percent: Option<u8>,
+    charging: bool,
+    tooltip: String,
+) -> Result<(), String> {
+    taskbar_hub::update_tray_battery(&app, percent, charging, &tooltip);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1086,6 +1092,9 @@ async fn exit_application(app: tauri::AppHandle) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .on_menu_event(|app, event| {
+            taskbar_hub::handle_tray_menu_event(app, event.id().as_ref());
+        })
         .setup(|app| {
             // Ensure the Windows taskbar & titlebar icon is always mounted at runtime as well as in PE resources
             if let (Some(window), Some(icon)) =
@@ -1106,7 +1115,10 @@ pub fn run() {
                                 }
                                 let settings = taskbar_hub::load_settings(&dir);
                                 if settings.enabled {
-                                    let _ = taskbar_hub::ensure_hub_window(&app_for_close, &settings);
+                                    let _ = taskbar_hub::sync_hub_presentation(
+                                        &app_for_close,
+                                        &settings,
+                                    );
                                 }
                             }
                         }
@@ -1117,7 +1129,7 @@ pub fn run() {
             if let Ok(dir) = portable_data_dir() {
                 let settings = taskbar_hub::load_settings(&dir);
                 if settings.enabled {
-                    let _ = taskbar_hub::ensure_hub_window(app.handle(), &settings);
+                    let _ = taskbar_hub::sync_hub_presentation(app.handle(), &settings);
                 }
             }
 
@@ -1176,6 +1188,7 @@ pub fn run() {
             save_taskbar_hub_settings,
             set_taskbar_hub_enabled,
             set_taskbar_hub_expanded,
+            update_tray_battery_summary,
             open_device_from_hub,
             show_main_window,
             exit_application,

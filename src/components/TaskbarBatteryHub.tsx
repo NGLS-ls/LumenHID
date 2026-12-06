@@ -15,13 +15,14 @@ import type { PeripheralDevice } from '../types/peripheral';
 import {
   exitApplication,
   getTaskbarHubSettings,
+  openDeviceFromHub,
   refreshNativeBatteries,
   saveTaskbarHubSettings,
   scanNativeWindowsDevices,
   setTaskbarHubEnabled,
   setTaskbarHubExpanded,
   showMainWindow,
-  openDeviceFromHub,
+  updateTrayBatterySummary,
   type TaskbarHubSettings,
   type TelemetryEventPayload,
 } from '../services/deviceBridge';
@@ -34,6 +35,7 @@ import {
 
 const DEFAULT_HUB_SETTINGS: TaskbarHubSettings = {
   enabled: true,
+  display_mode: 'tray',
   strategy: 'lowest',
   refresh_interval_secs: 30,
   keep_running_on_close: true,
@@ -82,6 +84,7 @@ export function TaskbarBatteryHub() {
   const [devices, setDevices] = useState<PeripheralDevice[]>([]);
   const [settings, setSettings] = useState<TaskbarHubSettings>(DEFAULT_HUB_SETTINGS);
   const [expanded, setExpanded] = useState(false);
+  const [caretRightPx, setCaretRightPx] = useState<number>(32);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [updatedAt, setUpdatedAt] = useState<string>(() => formatNowHm());
@@ -95,8 +98,8 @@ export function TaskbarBatteryHub() {
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const capsuleRef = useRef<HTMLButtonElement | null>(null);
 
-  const isDark =
-    settings.theme === 'dark' || (settings.theme !== 'light' && systemDark);
+  const isDark = settings.theme === 'dark' || (settings.theme !== 'light' && systemDark);
+  const isTrayMode = settings.display_mode !== 'capsule';
 
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
@@ -171,7 +174,7 @@ export function TaskbarBatteryHub() {
     return () => window.clearInterval(timer);
   }, [settings.strategy, devices.length]);
 
-  // Listen to passive telemetry broadcasts, settings updates, and Rust window focus-loss collapse
+  // Listen to passive telemetry, tray refresh trigger, settings updates, and Rust window state
   useEffect(() => {
     const onTelemetry = (ev: Event) => {
       const detail = (ev as CustomEvent<TelemetryEventPayload>).detail;
@@ -195,12 +198,23 @@ export function TaskbarBatteryHub() {
     };
 
     const onHubState = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ expanded?: boolean }>).detail;
+      const detail = (
+        ev as CustomEvent<{
+          expanded?: boolean;
+          displayMode?: string;
+          caretRightPx?: number | null;
+        }>
+      ).detail;
       if (typeof detail?.expanded === 'boolean') {
         setExpanded(detail.expanded);
         if (!detail.expanded) {
           setSettingsOpen(false);
+        } else {
+          void refreshBatteriesLight();
         }
+      }
+      if (typeof detail?.caretRightPx === 'number') {
+        setCaretRightPx(detail.caretRightPx);
       }
     };
 
@@ -209,6 +223,10 @@ export function TaskbarBatteryHub() {
       if (detail) {
         setSettings(detail);
       }
+    };
+
+    const onHubRefresh = () => {
+      void loadFullDevices();
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -222,14 +240,16 @@ export function TaskbarBatteryHub() {
     window.addEventListener('lumen-telemetry', onTelemetry);
     window.addEventListener('lumen-hub-state', onHubState);
     window.addEventListener('lumen-hub-settings', onHubSettings);
+    window.addEventListener('lumen-hub-refresh', onHubRefresh);
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('lumen-telemetry', onTelemetry);
       window.removeEventListener('lumen-hub-state', onHubState);
       window.removeEventListener('lumen-hub-settings', onHubSettings);
+      window.removeEventListener('lumen-hub-refresh', onHubRefresh);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [expanded]);
+  }, [expanded, loadFullDevices, refreshBatteriesLight]);
 
   const sortedDevices = useMemo(() => sortDevicesByBattery(devices), [devices]);
   const featured = useMemo(
@@ -237,13 +257,37 @@ export function TaskbarBatteryHub() {
     [devices, settings.strategy, carouselIdx]
   );
 
+  // Sync featured battery badge & multi-line tooltip back to native Windows System Tray icon
+  useEffect(() => {
+    if (!settings.enabled || !isTrayMode) return;
+    const lines = ['LumenHID 外设电量'];
+    if (sortedDevices.length === 0) {
+      lines.push('暂未检测到外接键鼠或蓝牙耳机');
+    } else {
+      for (const d of sortedDevices.slice(0, 5)) {
+        const pctLabel =
+          d.batteryPercent !== null
+            ? `${d.batteryPercent}%${d.charging ? ' ⚡' : ''}`
+            : d.activeProtocol === 'usb' || d.batterySource === 'wired'
+              ? '有线'
+              : '未知';
+        lines.push(`${d.name}: ${pctLabel}`);
+      }
+    }
+    void updateTrayBatterySummary(
+      featured?.batteryPercent ?? null,
+      Boolean(featured?.charging),
+      lines.join('\n')
+    );
+  }, [settings.enabled, isTrayMode, featured, sortedDevices]);
+
   const desiredPanelHeight = useMemo(() => {
     const visibleRows = Math.min(4, Math.max(1, sortedDevices.length));
-    const settingsExtra = settingsOpen ? 215 : 0;
-    return Math.min(520, Math.max(248, 152 + visibleRows * 56 + settingsExtra));
-  }, [sortedDevices.length, settingsOpen]);
+    const settingsExtra = settingsOpen ? 248 : 0;
+    const baseHeight = isTrayMode ? 124 : 156;
+    return Math.min(520, Math.max(244, baseHeight + visibleRows * 56 + settingsExtra));
+  }, [sortedDevices.length, settingsOpen, isTrayMode]);
 
-  // Keep native window height in sync whenever popover toggles or expands settings drawer
   useEffect(() => {
     if (!expanded) return;
     void setTaskbarHubExpanded(true, desiredPanelHeight);
@@ -295,6 +339,10 @@ export function TaskbarBatteryHub() {
       }${featured.charging ? '（充电中）' : ''} — 点击展开外设电量面板`
     : 'LumenHID 外设电量胶囊 — 点击展开';
 
+  const caretOffsetStyle = isTrayMode
+    ? { right: `${Math.max(20, Math.min(284, caretRightPx - 6))}px` }
+    : { right: '28px' };
+
   return (
     <div
       className="flex h-screen w-screen flex-col items-end justify-end overflow-hidden bg-transparent p-[2px] select-none"
@@ -302,9 +350,8 @@ export function TaskbarBatteryHub() {
         if (
           expanded &&
           popoverRef.current &&
-          capsuleRef.current &&
           !popoverRef.current.contains(e.target as Node) &&
-          !capsuleRef.current.contains(e.target as Node)
+          (!capsuleRef.current || !capsuleRef.current.contains(e.target as Node))
         ) {
           setExpanded(false);
           setSettingsOpen(false);
@@ -312,19 +359,23 @@ export function TaskbarBatteryHub() {
         }
       }}
     >
-      {/* Expanded Frosted-Glass Popover */}
-      {expanded && (
+      {/* Expanded Frosted-Glass Popover (shared by both Native System Tray & Floating Capsule modes) */}
+      {(expanded || isTrayMode) && (
         <div
           ref={popoverRef}
-          className={`relative mb-2 w-[320px] rounded-2xl border shadow-2xl backdrop-blur-xl transition-all ${
+          className={`relative w-[320px] rounded-2xl border shadow-2xl backdrop-blur-xl transition-all ${
+            isTrayMode ? 'mb-1.5' : 'mb-2'
+          } ${
+            expanded ? 'opacity-100' : 'pointer-events-none opacity-0'
+          } ${
             isDark
-              ? 'border-white/15 bg-[#1A1F26]/92 text-[#F1F5F9]'
-              : 'border-white/80 bg-[#F6F8FA]/94 text-[#181C20]'
+              ? 'border-white/15 bg-[#1A1F26]/94 text-[#F1F5F9]'
+              : 'border-white/80 bg-[#F6F8FA]/95 text-[#181C20]'
           }`}
         >
           {/* Header */}
           <div className="flex items-center justify-between px-4 pt-3.5 pb-2.5">
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex min-w-0 items-center gap-2">
               <span className="text-sm font-semibold tracking-tight">外设电量</span>
               <span
                 className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
@@ -385,7 +436,23 @@ export function TaskbarBatteryHub() {
               }`}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="opacity-80">胶囊展示策略</span>
+                <span className="opacity-80">任务栏驻留形式</span>
+                <select
+                  value={settings.display_mode}
+                  onChange={(e) => handleUpdateSettings({ display_mode: e.target.value })}
+                  className={`rounded border px-2 py-0.5 text-xs ${
+                    isDark
+                      ? 'border-white/15 bg-[#12161C] text-white'
+                      : 'border-black/15 bg-white text-[#181C20]'
+                  }`}
+                >
+                  <option value="tray">原生系统托盘（推荐）</option>
+                  <option value="capsule">任务栏悬浮胶囊</option>
+                </select>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="opacity-80">显示策略</span>
                 <select
                   value={settings.strategy}
                   onChange={(e) => handleUpdateSettings({ strategy: e.target.value })}
@@ -436,47 +503,49 @@ export function TaskbarBatteryHub() {
                 </select>
               </div>
 
-              <div className="flex items-center justify-between gap-2">
-                <span className="opacity-80">任务栏右距微调</span>
-                <div className="flex items-center gap-1 font-mono tabular-nums">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleUpdateSettings({
-                        offset_right_px: Math.max(40, settings.offset_right_px - 24),
-                      })
-                    }
-                    className={`rounded border px-1.5 py-0.5 text-[11px] ${
-                      isDark
-                        ? 'border-white/15 bg-white/5 hover:bg-white/10'
-                        : 'border-black/15 bg-white hover:bg-black/5'
-                    }`}
-                  >
-                    右移
-                  </button>
-                  <span className="min-w-[44px] text-center text-[11px] opacity-80">
-                    {settings.offset_right_px}px
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleUpdateSettings({
-                        offset_right_px: Math.min(900, settings.offset_right_px + 24),
-                      })
-                    }
-                    className={`rounded border px-1.5 py-0.5 text-[11px] ${
-                      isDark
-                        ? 'border-white/15 bg-white/5 hover:bg-white/10'
-                        : 'border-black/15 bg-white hover:bg-black/5'
-                    }`}
-                  >
-                    左移
-                  </button>
+              {!isTrayMode && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="opacity-80">胶囊右距微调</span>
+                  <div className="flex items-center gap-1 font-mono tabular-nums">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateSettings({
+                          offset_right_px: Math.max(40, settings.offset_right_px - 24),
+                        })
+                      }
+                      className={`rounded border px-1.5 py-0.5 text-[11px] ${
+                        isDark
+                          ? 'border-white/15 bg-white/5 hover:bg-white/10'
+                          : 'border-black/15 bg-white hover:bg-black/5'
+                      }`}
+                    >
+                      右移
+                    </button>
+                    <span className="min-w-[44px] text-center text-[11px] opacity-80">
+                      {settings.offset_right_px}px
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateSettings({
+                          offset_right_px: Math.min(900, settings.offset_right_px + 24),
+                        })
+                      }
+                      className={`rounded border px-1.5 py-0.5 text-[11px] ${
+                        isDark
+                          ? 'border-white/15 bg-white/5 hover:bg-white/10'
+                          : 'border-black/15 bg-white hover:bg-black/5'
+                      }`}
+                    >
+                      左移
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
 
               <label className="flex cursor-pointer items-center justify-between pt-0.5">
-                <span className="opacity-80">关闭主窗保留任务栏胶囊</span>
+                <span className="opacity-80">关闭主窗保留任务栏驻留</span>
                 <input
                   type="checkbox"
                   checked={settings.keep_running_on_close}
@@ -497,7 +566,11 @@ export function TaskbarBatteryHub() {
                 />
               </label>
 
-              <div className="flex items-center gap-1.5 border-t border-black/10 pt-2 dark:border-white/10">
+              <div
+                className={`flex items-center gap-1.5 border-t pt-2 ${
+                  isDark ? 'border-white/10' : 'border-black/10'
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() => {
@@ -523,13 +596,13 @@ export function TaskbarBatteryHub() {
                       : 'border-black/15 hover:bg-black/5'
                   }`}
                 >
-                  移除胶囊
+                  关闭驻留
                 </button>
                 <button
                   type="button"
                   title="完全退出 LumenHID"
                   onClick={() => void exitApplication()}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-500 hover:bg-rose-500/20 transition-colors"
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-500 transition-colors hover:bg-rose-500/20"
                 >
                   <Power className="h-3 w-3" />
                   <span>退出</span>
@@ -538,7 +611,7 @@ export function TaskbarBatteryHub() {
             </div>
           )}
 
-          {/* Device List (Clickable to jump to main app & device settings) */}
+          {/* Device List (Clickable to jump straight into main app & device settings) */}
           <div
             className={`max-h-[240px] divide-y overflow-y-auto px-2 ${
               isDark ? 'divide-white/10' : 'divide-black/8'
@@ -579,16 +652,16 @@ export function TaskbarBatteryHub() {
                     <div className="flex min-w-0 items-center gap-2.5">
                       <div
                         className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
-                          isDark ? 'bg-white/[0.06] text-white/80' : 'bg-black/[0.04] text-[#181C20]/80'
+                          isDark
+                            ? 'bg-white/[0.06] text-white/80'
+                            : 'bg-black/[0.04] text-[#181C20]/80'
                         }`}
                       >
                         <DeviceIcon category={dev.category} className="h-4.5 w-4.5" />
                       </div>
                       <div className="min-w-0">
                         <div className="truncate text-xs font-semibold">{dev.name}</div>
-                        <div className="mt-0.5 flex items-center gap-1 text-[11px] opacity-65 truncate">
-                          <span>{subText}</span>
-                        </div>
+                        <div className="mt-0.5 truncate text-[11px] opacity-65">{subText}</div>
                       </div>
                     </div>
 
@@ -630,9 +703,10 @@ export function TaskbarBatteryHub() {
             <span>点击设备直达调校 · 每 {settings.refresh_interval_secs} 秒</span>
           </div>
 
-          {/* Downward Caret aligned directly above the compact capsule */}
+          {/* Downward Caret aligned directly over either the tray icon or floating capsule */}
           <div
-            className={`absolute -bottom-1.5 right-8 h-3 w-3 rotate-45 border-r border-b ${
+            style={caretOffsetStyle}
+            className={`absolute -bottom-1.5 h-3 w-3 rotate-45 border-r border-b ${
               isDark
                 ? 'border-white/15 bg-[#1A1F26]/95'
                 : 'border-white/80 bg-[#F6F8FA]/95'
@@ -641,33 +715,35 @@ export function TaskbarBatteryHub() {
         </div>
       )}
 
-      {/* Always-visible Compact Taskbar Battery Capsule (Icon + % ONLY, no Chinese device name) */}
-      <button
-        ref={capsuleRef}
-        type="button"
-        onClick={handleToggleCapsule}
-        title={capsuleTitle}
-        aria-label={capsuleTitle}
-        aria-expanded={expanded}
-        className="inline-flex h-[32px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold text-white shadow-md transition-colors hover:brightness-110 active:scale-[0.98]"
-        style={{
-          backgroundColor: isLowAlert ? '#BE123C' : isDark ? '#2B6B68' : '#1D4E4C',
-          borderColor: 'rgba(255, 255, 255, 0.28)',
-        }}
-      >
-        <span
-          className="h-2 w-2 shrink-0 rounded-full"
-          style={{ backgroundColor: featuredColors.dot }}
-        />
-        <DeviceIcon category={featured?.category ?? 'mouse'} className="h-3.5 w-3.5 shrink-0" />
-        {featured?.charging && <Zap className="h-3 w-3 shrink-0 fill-current text-emerald-300" />}
-        <span className="font-mono tabular-nums tracking-tight">{capsuleText}</span>
-        <ChevronUp
-          className={`h-3 w-3 shrink-0 opacity-85 transition-transform duration-150 ${
-            expanded ? 'rotate-180' : ''
-          }`}
-        />
-      </button>
+      {/* Optional Floating Capsule Button (rendered ONLY when user switches to 'capsule' mode) */}
+      {!isTrayMode && (
+        <button
+          ref={capsuleRef}
+          type="button"
+          onClick={handleToggleCapsule}
+          title={capsuleTitle}
+          aria-label={capsuleTitle}
+          aria-expanded={expanded}
+          className="inline-flex h-[32px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold text-white shadow-md transition-colors hover:brightness-110 active:scale-[0.98]"
+          style={{
+            backgroundColor: isLowAlert ? '#BE123C' : isDark ? '#2B6B68' : '#1D4E4C',
+            borderColor: 'rgba(255, 255, 255, 0.28)',
+          }}
+        >
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{ backgroundColor: featuredColors.dot }}
+          />
+          <DeviceIcon category={featured?.category ?? 'mouse'} className="h-3.5 w-3.5 shrink-0" />
+          {featured?.charging && <Zap className="h-3 w-3 shrink-0 fill-current text-emerald-300" />}
+          <span className="font-mono tracking-tight tabular-nums">{capsuleText}</span>
+          <ChevronUp
+            className={`h-3 w-3 shrink-0 opacity-85 transition-transform duration-150 ${
+              expanded ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+      )}
     </div>
   );
 }

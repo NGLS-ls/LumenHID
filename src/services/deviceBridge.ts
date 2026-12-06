@@ -941,6 +941,7 @@ export async function resetKeyboardRgbDefault(): Promise<
 
 export interface TaskbarHubSettings {
   enabled: boolean;
+  display_mode: 'tray' | 'capsule' | string;
   strategy: 'lowest' | 'carousel' | string;
   refresh_interval_secs: number;
   keep_running_on_close: boolean;
@@ -978,6 +979,19 @@ export async function setTaskbarHubExpanded(
   return invokeNativeCommand<boolean>('set_taskbar_hub_expanded', {
     expanded,
     panelHeight: panelHeight ?? null,
+  });
+}
+
+export async function updateTrayBatterySummary(
+  percent: number | null,
+  charging: boolean,
+  tooltip: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invokeNativeCommand('update_tray_battery_summary', {
+    percent,
+    charging,
+    tooltip,
   });
 }
 
