@@ -62,6 +62,25 @@ function DeviceIcon({
   return <Headphones className={className} strokeWidth={1.9} />;
 }
 
+function ChargingMiniBatteryIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      <rect x="7" y="4" width="10" height="17" rx="2.5" stroke="#FFFFFF" strokeWidth="1.9" />
+      <path d="M10 2.2h4" stroke="#FFFFFF" strokeWidth="2" strokeLinecap="round" />
+      <rect className="lumen-charge-bar-3" x="9.5" y="7.2" width="5" height="2.6" rx="0.8" fill="#FFFFFF" />
+      <rect className="lumen-charge-bar-2" x="9.5" y="11.1" width="5" height="2.6" rx="0.8" fill="#FFFFFF" />
+      <rect className="lumen-charge-bar-1" x="9.5" y="15" width="5" height="2.6" rx="0.8" fill="#FFFFFF" />
+    </svg>
+  );
+}
+
 function visualColors(level: BatteryVisualLevel) {
   if (level === 'low') {
     return { text: '#DC2626', bar: '#EF4444', dot: '#FB7185' };
@@ -323,7 +342,7 @@ export function TaskbarBatteryHub() {
     featured?.batteryPercent ?? null,
     Boolean(featured?.charging)
   );
-  const featuredColors = visualColors(featuredLevel);
+  const isChargingFeatured = Boolean(featured?.charging);
   const isLowAlert = featuredLevel === 'low';
 
   const capsuleText =
@@ -724,24 +743,40 @@ export function TaskbarBatteryHub() {
           title={capsuleTitle}
           aria-label={capsuleTitle}
           aria-expanded={expanded}
-          className="inline-flex h-[32px] shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold text-white shadow-md transition-colors hover:brightness-110 active:scale-[0.98]"
+          className="relative inline-flex h-[32px] shrink-0 items-center overflow-hidden rounded-full border px-2.5 text-xs font-semibold text-white shadow-md transition-colors hover:brightness-110 active:scale-[0.98]"
           style={{
-            backgroundColor: isLowAlert ? '#BE123C' : isDark ? '#2B6B68' : '#1D4E4C',
-            borderColor: 'rgba(255, 255, 255, 0.28)',
+            backgroundColor: isChargingFeatured
+              ? '#15803D'
+              : isLowAlert
+                ? '#BE123C'
+                : isDark
+                  ? '#2B6B68'
+                  : '#1D4E4C',
+            borderColor: isChargingFeatured
+              ? 'rgba(255, 255, 255, 0.34)'
+              : 'rgba(255, 255, 255, 0.28)',
           }}
         >
-          <span
-            className="h-2 w-2 shrink-0 rounded-full"
-            style={{ backgroundColor: featuredColors.dot }}
-          />
-          <DeviceIcon category={featured?.category ?? 'mouse'} className="h-3.5 w-3.5 shrink-0" />
-          {featured?.charging && <Zap className="h-3 w-3 shrink-0 fill-current text-emerald-300" />}
-          <span className="font-mono tracking-tight tabular-nums">{capsuleText}</span>
-          <ChevronUp
-            className={`h-3 w-3 shrink-0 opacity-85 transition-transform duration-150 ${
-              expanded ? 'rotate-180' : ''
-            }`}
-          />
+          {isChargingFeatured && (
+            <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-full">
+              <div className="lumen-capsule-shimmer-bar" />
+            </div>
+          )}
+          <span className="relative z-10 inline-flex items-center">
+            <span className={`lumen-charge-slot ${isChargingFeatured ? 'is-visible' : 'is-hidden'}`}>
+              <ChargingMiniBatteryIcon />
+            </span>
+            <DeviceIcon
+              category={featured?.category ?? 'mouse'}
+              className="mr-1.5 h-3.5 w-3.5 shrink-0"
+            />
+            <span className="mr-1 font-mono tracking-tight tabular-nums">{capsuleText}</span>
+            <ChevronUp
+              className={`h-3 w-3 shrink-0 opacity-85 transition-transform duration-150 ${
+                expanded ? 'rotate-180' : ''
+              }`}
+            />
+          </span>
         </button>
       )}
     </div>
