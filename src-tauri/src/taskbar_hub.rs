@@ -22,7 +22,7 @@ pub const MENU_REFRESH: &str = "tray_refresh";
 pub const MENU_TOGGLE_MODE: &str = "tray_toggle_mode";
 pub const MENU_EXIT: &str = "tray_exit";
 
-pub const COLLAPSED_WIDTH_LOGICAL: u32 = 108;
+pub const COLLAPSED_WIDTH_LOGICAL: u32 = 96;
 pub const COLLAPSED_HEIGHT_LOGICAL: u32 = 36;
 pub const EXPANDED_WIDTH_LOGICAL: u32 = 332;
 pub const DEFAULT_EXPANDED_HEIGHT_LOGICAL: u32 = 400;

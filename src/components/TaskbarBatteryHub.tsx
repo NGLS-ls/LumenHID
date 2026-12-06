@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
-  ChevronUp,
   Headphones,
   Keyboard,
   Mouse,
@@ -791,12 +790,7 @@ export function TaskbarBatteryHub() {
               category={featured?.category ?? 'mouse'}
               className="mr-1.5 h-3.5 w-3.5 shrink-0"
             />
-            <span className="mr-1 font-mono tracking-tight tabular-nums">{capsuleText}</span>
-            <ChevronUp
-              className={`h-3 w-3 shrink-0 opacity-85 transition-transform duration-150 ${
-                expanded ? 'rotate-180' : ''
-              }`}
-            />
+            <span className="font-mono tracking-tight tabular-nums">{capsuleText}</span>
           </span>
         </button>
       )}
