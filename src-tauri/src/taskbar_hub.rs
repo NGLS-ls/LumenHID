@@ -1,3 +1,4 @@
+use crate::native_taskbar_strip::{self, TaskbarStripState};
 use crate::protocols::TelemetryEvent;
 use crate::vendor_protocols::DiscoveredPeripheral;
 use serde::{Deserialize, Serialize};
@@ -22,29 +23,28 @@ pub const MENU_REFRESH: &str = "tray_refresh";
 pub const MENU_TOGGLE_MODE: &str = "tray_toggle_mode";
 pub const MENU_EXIT: &str = "tray_exit";
 
-pub const COLLAPSED_WIDTH_LOGICAL: u32 = 96;
-pub const COLLAPSED_HEIGHT_LOGICAL: u32 = 36;
 pub const EXPANDED_WIDTH_LOGICAL: u32 = 332;
 pub const DEFAULT_EXPANDED_HEIGHT_LOGICAL: u32 = 400;
 
 static HUB_EXPANDED: AtomicBool = AtomicBool::new(false);
 static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
-static HUB_KEEP_ALIVE_SPAWNED: AtomicBool = AtomicBool::new(false);
-static HIDDEN_FOR_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static LAST_EXPAND_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
-static LAST_TRAY_CLICK_X: AtomicI32 = AtomicI32::new(-1);
+static LAST_COLLAPSE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_ANCHOR_CLICK_X: AtomicI32 = AtomicI32::new(-1);
 
 #[derive(Debug, Clone)]
 struct TraySummaryCache {
+    category: String,
     percent: Option<u8>,
     charging: bool,
     tooltip: String,
-    devices_map: HashMap<String, (String, Option<u8>, bool)>,
+    devices_map: HashMap<String, (String, String, Option<u8>, bool)>,
 }
 
 impl Default for TraySummaryCache {
     fn default() -> Self {
         Self {
+            category: "mouse".to_string(),
             percent: None,
             charging: false,
             tooltip: "LumenHID 外设电量（点击查看详情）".to_string(),
@@ -78,8 +78,8 @@ pub struct WinRect {
 #[serde(default)]
 pub struct TaskbarHubSettings {
     pub enabled: bool,
-    /// "tray" = Windows native system tray icon (zero tab overlap & OS-native fullscreen behavior)
-    /// "capsule" = always-on-top floating pill over taskbar (auto-hides during fullscreen)
+    /// "taskbar" = Win32 native Shell_TrayWnd layered child strip (anchored left of TrayNotifyWnd, hides natively in fullscreen)
+    /// "tray" = Windows native system tray numeric badge inside TrayNotifyWnd
     pub display_mode: String,
     pub strategy: String,
     pub refresh_interval_secs: u64,
@@ -93,7 +93,7 @@ impl Default for TaskbarHubSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            display_mode: "tray".to_string(),
+            display_mode: "taskbar".to_string(),
             strategy: "lowest".to_string(),
             refresh_interval_secs: 30,
             keep_running_on_close: true,
@@ -107,8 +107,8 @@ impl Default for TaskbarHubSettings {
 impl TaskbarHubSettings {
     pub fn sanitized(mut self) -> Self {
         self.display_mode = match self.display_mode.trim() {
-            "capsule" => "capsule".to_string(),
-            _ => "tray".to_string(),
+            "tray" => "tray".to_string(),
+            _ => "taskbar".to_string(),
         };
         self.strategy = match self.strategy.trim() {
             "carousel" => "carousel".to_string(),
@@ -169,54 +169,8 @@ pub fn should_hide_main_on_close(data_dir: &Path) -> bool {
     settings.enabled && settings.keep_running_on_close
 }
 
-/// Computes the exact physical `(x, y, width, height)` for floating `capsule` mode.
-/// Both collapsed and expanded states share the exact same `(anchor_right, anchor_bottom)`
-/// so the capsule stays pixel-stationary while the frosted popover expands upward above it.
-pub fn compute_hub_rect(
-    taskbar: WinRect,
-    screen_w: i32,
-    screen_h: i32,
-    scale: f64,
-    offset_right_logical: i32,
-    expanded: bool,
-    expanded_height_logical: u32,
-) -> (i32, i32, u32, u32) {
-    let scale = if scale.is_finite() && scale > 0.25 {
-        scale
-    } else {
-        1.0
-    };
-    let offset_right_logical = offset_right_logical.clamp(40, 900);
-    let collapsed_w = ((COLLAPSED_WIDTH_LOGICAL as f64) * scale).round() as i32;
-    let collapsed_h = ((COLLAPSED_HEIGHT_LOGICAL as f64) * scale).round() as i32;
-    let taskbar_h = (taskbar.bottom - taskbar.top).max(collapsed_h);
-
-    let anchor_right = (taskbar.right - ((offset_right_logical as f64) * scale).round() as i32)
-        .clamp(collapsed_w.min(screen_w.max(collapsed_w)), screen_w.max(collapsed_w));
-    let anchor_bottom =
-        (taskbar.top + ((taskbar_h + collapsed_h) / 2)).clamp(collapsed_h, screen_h.max(collapsed_h));
-
-    let (target_w, target_h) = if expanded {
-        let exp_h = expanded_height_logical.clamp(240, 520);
-        (
-            ((EXPANDED_WIDTH_LOGICAL as f64) * scale).round() as i32,
-            ((exp_h as f64) * scale).round() as i32,
-        )
-    } else {
-        (collapsed_w, collapsed_h)
-    };
-
-    let w_clamped = target_w.max(1).min(screen_w.max(target_w));
-    let h_clamped = target_h.max(1).min(screen_h.max(target_h));
-
-    let x = (anchor_right - w_clamped).clamp(0, (screen_w - w_clamped).max(0));
-    let y = (anchor_bottom - h_clamped).clamp(0, (screen_h - h_clamped).max(0));
-
-    (x, y, w_clamped as u32, h_clamped as u32)
-}
-
 /// Computes the exact physical `(x, y, width, height, caret_right_logical)` for the popover
-/// anchored directly above the clicked Windows system tray icon.
+/// anchored directly above either the native taskbar strip or the clicked system tray icon.
 pub fn compute_tray_popover_rect(
     taskbar: WinRect,
     screen_w: i32,
@@ -240,11 +194,12 @@ pub fn compute_tray_popover_rect(
 
     let target_center_x = click_x_physical
         .filter(|&cx| cx > 0)
-        .unwrap_or_else(|| taskbar.right - (120.0 * scale).round() as i32);
+        .unwrap_or_else(|| taskbar.right - (180.0 * scale).round() as i32);
 
     let max_x = (screen_w - w_clamped - margin).max(0);
     let x = (target_center_x - (w_clamped / 2)).clamp(margin.min(max_x), max_x);
-    let y = (taskbar.top - gap_above_tb - h_clamped).clamp(margin.min((screen_h - h_clamped).max(0)), (screen_h - h_clamped).max(0));
+    let y = (taskbar.top - gap_above_tb - h_clamped)
+        .clamp(margin.min((screen_h - h_clamped).max(0)), (screen_h - h_clamped).max(0));
 
     let dist_from_right_logical = (((x + w_clamped) - target_center_x) as f64 / scale).round() as i32;
     let caret_right_logical = dist_from_right_logical.clamp(24, (EXPANDED_WIDTH_LOGICAL as i32) - 36);
@@ -297,28 +252,25 @@ fn blend_pixel(rgba: &mut [u8], x: usize, y: usize, size: usize, color: [u8; 4])
     rgba[idx] = ((color[0] as f32 * a) + (rgba[idx] as f32 * inv)).round() as u8;
     rgba[idx + 1] = ((color[1] as f32 * a) + (rgba[idx + 1] as f32 * inv)).round() as u8;
     rgba[idx + 2] = ((color[2] as f32 * a) + (rgba[idx + 2] as f32 * inv)).round() as u8;
-    let out_a = color[3].max(rgba[idx + 3]);
-    rgba[idx + 3] = out_a;
+    rgba[idx + 3] = color[3].max(rgba[idx + 3]);
 }
 
 /// Renders a crisp 32x32 RGBA rounded badge showing the battery percentage directly inside
-/// the native Windows system tray without occupying any taskbar app-tab space.
+/// the native Windows system tray (used when user selects `"tray"` mode).
 pub fn render_tray_battery_icon(percent: Option<u8>, charging: bool) -> Image<'static> {
     const SIZE: usize = 32;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
 
     let fill: [u8; 3] = if charging {
-        [22, 163, 74] // Emerald green when charging
+        [22, 163, 74]
     } else {
         match percent {
-            Some(p) if p <= 20 => [225, 29, 72],  // Crimson low-battery alert
-            Some(p) if p <= 40 => [217, 119, 6],  // Amber warning
-            Some(_) => [15, 118, 110],            // LumenHID teal normal
-            None => [71, 85, 105],                // Slate unknown
+            Some(p) if p < 5 => [190, 18, 60], // Crimson low-battery alert strictly < 5%
+            Some(_) => [15, 118, 110],
+            None => [71, 85, 105],
         }
     };
 
-    // Draw 30x30 rounded badge at (1..31, 1..31) with radius 7px + subtle 1px border rim
     let r = 7.0_f32;
     let c0 = 1.0_f32 + r;
     let c1 = 30.0_f32 - r;
@@ -335,7 +287,6 @@ pub fn render_tray_battery_icon(percent: Option<u8>, charging: bool) -> Image<'s
                 let is_rim = dist >= r - 1.05;
                 let idx = (y * SIZE + x) * 4;
                 if is_rim {
-                    // Subtle crisp white border so badge pops cleanly on dark & light Win11 taskbars
                     let rim_mix = 0.26_f32;
                     rgba[idx] = ((fill[0] as f32) * (1.0 - rim_mix) + 255.0 * rim_mix).round() as u8;
                     rgba[idx + 1] = ((fill[1] as f32) * (1.0 - rim_mix) + 255.0 * rim_mix).round() as u8;
@@ -350,7 +301,6 @@ pub fn render_tray_battery_icon(percent: Option<u8>, charging: bool) -> Image<'s
         }
     }
 
-    // Bottom progress strip (x: 5..27, y: 25..28)
     let bar_x0 = 5usize;
     let bar_w = 22usize;
     let pct_val = percent.unwrap_or(0).min(100) as usize;
@@ -374,7 +324,6 @@ pub fn render_tray_battery_icon(percent: Option<u8>, charging: bool) -> Image<'s
         }
     }
 
-    // Charging dot indicator in top-right corner when plugged in
     if charging {
         for dy in 4..9 {
             for dx in 24..29 {
@@ -386,10 +335,8 @@ pub fn render_tray_battery_icon(percent: Option<u8>, charging: bool) -> Image<'s
         }
     }
 
-    // Centered crisp white digits
     match percent {
         Some(100) => {
-            // Three compact 3x5 digits at 2x scale (6px wide + 1px gap => 20px total, centered at x=6, y=9)
             let chars = ['1', '0', '0'];
             for (ci, ch) in chars.iter().enumerate() {
                 let gx = 6 + ci * 7;
@@ -487,23 +434,13 @@ mod win_api {
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
     #[repr(C)]
-    #[derive(Clone, Copy)]
     struct NativeRect {
         left: i32,
         top: i32,
         right: i32,
         bottom: i32,
-    }
-
-    #[repr(C)]
-    struct MonitorInfo {
-        cb_size: u32,
-        rc_monitor: NativeRect,
-        rc_work: NativeRect,
-        dw_flags: u32,
     }
 
     #[link(name = "user32")]
@@ -520,30 +457,10 @@ mod win_api {
             cy: i32,
             u_flags: u32,
         ) -> i32;
-        fn GetForegroundWindow() -> isize;
-        fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
-        fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
-        fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
-        fn IsWindowVisible(hwnd: isize) -> i32;
-        fn IsIconic(hwnd: isize) -> i32;
-    }
-
-    #[link(name = "shell32")]
-    extern "system" {
-        fn SHQueryUserNotificationState(pquns: *mut i32) -> i32;
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
-    }
-
-    fn window_class_name(hwnd: isize) -> String {
-        let mut buf = [0u16; 128];
-        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
-        if len <= 0 {
-            return String::new();
-        }
-        String::from_utf16_lossy(&buf[..len as usize])
     }
 
     pub fn query_screen_and_taskbar(scale: f64) -> (i32, i32, WinRect) {
@@ -591,98 +508,6 @@ mod win_api {
                     bottom: screen_h,
                 },
             )
-        }
-    }
-
-    /// Detects Direct3D exclusive games, presentation mode, HTML5 video fullscreen
-    /// (Chrome/Edge/Bilibili/YouTube), and auto-hidden/covered taskbars cleanly.
-    pub fn is_fullscreen_app_active(self_hwnd: isize) -> bool {
-        unsafe {
-            let mut state: i32 = 0;
-            if SHQueryUserNotificationState(&mut state) == 0 {
-                // QUNS_BUSY (2), QUNS_RUNNING_D3D_FULL_SCREEN (3), QUNS_PRESENTATION_MODE (4)
-                if matches!(state, 2..=4) {
-                    return true;
-                }
-            }
-
-            let fg = GetForegroundWindow();
-            if fg != 0
-                && fg != self_hwnd
-                && IsWindowVisible(fg) != 0
-                && IsIconic(fg) == 0
-            {
-                let cls = window_class_name(fg);
-                let is_shell_desktop = matches!(
-                    cls.as_str(),
-                    "Shell_TrayWnd"
-                        | "Shell_SecondaryTrayWnd"
-                        | "Progman"
-                        | "WorkerW"
-                        | "Windows.UI.Core.CoreWindow"
-                );
-                if !is_shell_desktop {
-                    let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-                    if hmon != 0 {
-                        let mut mi = MonitorInfo {
-                            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-                            rc_monitor: NativeRect {
-                                left: 0,
-                                top: 0,
-                                right: 0,
-                                bottom: 0,
-                            },
-                            rc_work: NativeRect {
-                                left: 0,
-                                top: 0,
-                                right: 0,
-                                bottom: 0,
-                            },
-                            dw_flags: 0,
-                        };
-                        let mut wrc = NativeRect {
-                            left: 0,
-                            top: 0,
-                            right: 0,
-                            bottom: 0,
-                        };
-                        if GetMonitorInfoW(hmon, &mut mi) != 0
-                            && GetWindowRect(fg, &mut wrc) != 0
-                        {
-                            let mon = mi.rc_monitor;
-                            if wrc.left <= mon.left + 1
-                                && wrc.top <= mon.top + 1
-                                && wrc.right >= mon.right - 1
-                                && wrc.bottom >= mon.bottom - 1
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let class_w = to_wide("Shell_TrayWnd");
-            let tray_hwnd = FindWindowW(class_w.as_ptr(), std::ptr::null());
-            if tray_hwnd != 0 {
-                if IsWindowVisible(tray_hwnd) == 0 {
-                    return true;
-                }
-                let mut trc = NativeRect {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                if GetWindowRect(tray_hwnd, &mut trc) != 0 {
-                    let screen_h = GetSystemMetrics(SM_CYSCREEN).max(600);
-                    if trc.top >= screen_h - 4 {
-                        return true;
-                    }
-                }
-            }
-
-            false
         }
     }
 
@@ -746,10 +571,6 @@ mod win_api {
         )
     }
 
-    pub fn is_fullscreen_app_active(_self_hwnd: isize) -> bool {
-        false
-    }
-
     pub fn promote_topmost_no_activate(_hwnd: isize) {}
 
     pub fn sync_autostart_registry(_enabled: bool) {}
@@ -776,32 +597,7 @@ fn monitor_scale(app: &tauri::AppHandle, win: &WebviewWindow) -> f64 {
         .unwrap_or(1.0)
 }
 
-fn apply_capsule_geometry(
-    app: &tauri::AppHandle,
-    win: &WebviewWindow,
-    settings: &TaskbarHubSettings,
-    expanded: bool,
-    expanded_height_logical: Option<u32>,
-) {
-    let scale = monitor_scale(app, win);
-    let (screen_w, screen_h, taskbar) = win_api::query_screen_and_taskbar(scale);
-    let exp_h = expanded_height_logical.unwrap_or(DEFAULT_EXPANDED_HEIGHT_LOGICAL);
-    let (x, y, w, h) = compute_hub_rect(
-        taskbar,
-        screen_w,
-        screen_h,
-        scale,
-        settings.offset_right_px,
-        expanded,
-        exp_h,
-    );
-
-    let _ = win.set_size(PhysicalSize::new(w, h));
-    let _ = win.set_position(PhysicalPosition::new(x, y));
-    promote_window_topmost(win);
-}
-
-fn apply_tray_popover_geometry(
+fn apply_popover_geometry(
     app: &tauri::AppHandle,
     win: &WebviewWindow,
     click_x: Option<i32>,
@@ -848,63 +644,6 @@ pub fn broadcast_settings(app: &tauri::AppHandle, settings: &TaskbarHubSettings)
     }
 }
 
-fn ensure_capsule_guard_loop(app: &tauri::AppHandle) {
-    if HUB_KEEP_ALIVE_SPAWNED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-
-    let handle = app.clone();
-    std::thread::Builder::new()
-        .name("lumen-hub-guard".to_string())
-        .spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(450));
-            if ALLOW_EXIT.load(Ordering::Acquire) {
-                break;
-            }
-            let Some(dir) = crate::portable_data_dir().ok() else {
-                continue;
-            };
-            let settings = load_settings(&dir);
-            if !settings.enabled || settings.display_mode != "capsule" {
-                if HIDDEN_FOR_FULLSCREEN.swap(false, Ordering::AcqRel) {
-                    // Reset clean state when not in capsule mode
-                }
-                continue;
-            }
-
-            let Some(win) = handle.get_webview_window(HUB_WINDOW_LABEL) else {
-                continue;
-            };
-
-            #[cfg(windows)]
-            let self_hwnd = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
-            #[cfg(not(windows))]
-            let self_hwnd = 0isize;
-
-            let fullscreen = win_api::is_fullscreen_app_active(self_hwnd);
-            if fullscreen {
-                if !HIDDEN_FOR_FULLSCREEN.load(Ordering::Acquire) {
-                    HIDDEN_FOR_FULLSCREEN.store(true, Ordering::Release);
-                    if is_hub_expanded() {
-                        HUB_EXPANDED.store(false, Ordering::Release);
-                        dispatch_hub_state(&handle, false, "capsule", None);
-                    }
-                    let _ = win.hide();
-                }
-            } else if HIDDEN_FOR_FULLSCREEN.swap(false, Ordering::AcqRel) {
-                apply_capsule_geometry(&handle, &win, &settings, false, None);
-                let _ = win.show();
-                promote_window_topmost(&win);
-            } else if !is_hub_expanded() {
-                promote_window_topmost(&win);
-            }
-        })
-        .ok();
-}
-
 pub fn ensure_tray_icon(app: &tauri::AppHandle) -> Result<(), String> {
     if let Some(existing) = app.tray_by_id(TRAY_ICON_ID) {
         let _ = existing.set_visible(true);
@@ -918,7 +657,7 @@ pub fn ensure_tray_icon(app: &tauri::AppHandle) -> Result<(), String> {
     let mode_item = MenuItem::with_id(
         app,
         MENU_TOGGLE_MODE,
-        "切换系统托盘 / 悬浮胶囊模式",
+        "切换原生任务栏电量条 / 系统托盘徽章",
         true,
         None::<&str>,
     )
@@ -948,9 +687,12 @@ pub fn ensure_tray_icon(app: &tauri::AppHandle) -> Result<(), String> {
                 ..
             } = event
             {
+                if now_ms().saturating_sub(LAST_COLLAPSE_MS.load(Ordering::Acquire)) < 240 {
+                    return;
+                }
                 let next_expanded = !is_hub_expanded();
                 let click_x = position.x.round() as i32;
-                LAST_TRAY_CLICK_X.store(click_x, Ordering::Release);
+                LAST_ANCHOR_CLICK_X.store(click_x, Ordering::Release);
                 let _ = set_hub_expanded(&app_for_click, next_expanded, None);
             }
         })
@@ -964,13 +706,31 @@ pub fn remove_tray_icon(app: &tauri::AppHandle) {
     let _ = app.remove_tray_by_id(TRAY_ICON_ID);
 }
 
+fn current_strip_state(visible: bool) -> TaskbarStripState {
+    tray_cache_lock()
+        .lock()
+        .map(|c| TaskbarStripState {
+            category: c.category.clone(),
+            percent: c.percent,
+            charging: c.charging,
+            visible,
+        })
+        .unwrap_or(TaskbarStripState {
+            visible,
+            ..Default::default()
+        })
+}
+
 pub fn update_tray_battery(
     app: &tauri::AppHandle,
+    category: Option<&str>,
     percent: Option<u8>,
     charging: bool,
     tooltip: &str,
 ) {
+    let resolved_cat = category.unwrap_or("mouse").to_string();
     if let Ok(mut cache) = tray_cache_lock().lock() {
+        cache.category = resolved_cat.clone();
         cache.percent = percent;
         cache.charging = charging;
         cache.tooltip = tooltip.to_string();
@@ -978,6 +738,17 @@ pub fn update_tray_battery(
     if let Some(tray) = app.tray_by_id(TRAY_ICON_ID) {
         let _ = tray.set_icon(Some(render_tray_battery_icon(percent, charging)));
         let _ = tray.set_tooltip(Some(tooltip));
+    }
+    if let Ok(dir) = crate::portable_data_dir() {
+        let settings = load_settings(&dir);
+        if settings.enabled && settings.display_mode != "tray" {
+            native_taskbar_strip::start_or_update(TaskbarStripState {
+                category: resolved_cat,
+                percent,
+                charging,
+                visible: true,
+            });
+        }
     }
 }
 
@@ -990,37 +761,63 @@ pub fn update_tray_from_discovered(app: &tauri::AppHandle, devices: &[Discovered
         let key = format!("{}:{}", d.vendor_id, d.product_id);
         cache.devices_map.insert(
             key,
-            (d.product_name.clone(), d.battery_percent, d.charging),
+            (
+                d.product_name.clone(),
+                d.category.clone(),
+                d.battery_percent,
+                d.charging,
+            ),
         );
     }
-    let (pct, chg, tip) = summarize_cache(&cache.devices_map);
+    let (cat, pct, chg, tip) = summarize_cache(&cache.devices_map);
     drop(cache);
-    update_tray_battery(app, pct, chg, &tip);
+    update_tray_battery(app, Some(&cat), pct, chg, &tip);
 }
 
 pub fn update_tray_from_telemetry(app: &tauri::AppHandle, payload: &TelemetryEvent) {
     let Ok(mut cache) = tray_cache_lock().lock() else {
         return;
     };
+    let old_cat = cache
+        .devices_map
+        .values()
+        .next()
+        .map(|v| v.1.clone())
+        .unwrap_or_else(|| "mouse".to_string());
     let key = format!("{}:{}", payload.vendor_id, payload.product_id);
+    let existing_cat = cache
+        .devices_map
+        .get(&key)
+        .map(|v| v.1.clone())
+        .unwrap_or_else(|| {
+            if payload.vendor_id == "0x1D57" {
+                "mouse".to_string()
+            } else {
+                old_cat
+            }
+        });
+    if payload.vendor_id == "0x1D57" {
+        cache.devices_map.retain(|k, _| !k.starts_with("0x1D57:"));
+    }
     cache.devices_map.insert(
         key,
         (
             payload.product_name.clone(),
+            existing_cat,
             payload.battery_percent,
             payload.charging,
         ),
     );
-    let (pct, chg, tip) = summarize_cache(&cache.devices_map);
+    let (cat, pct, chg, tip) = summarize_cache(&cache.devices_map);
     drop(cache);
-    update_tray_battery(app, pct, chg, &tip);
+    update_tray_battery(app, Some(&cat), pct, chg, &tip);
 }
 
 fn summarize_cache(
-    map: &HashMap<String, (String, Option<u8>, bool)>,
-) -> (Option<u8>, bool, String) {
-    let mut rows: Vec<&(String, Option<u8>, bool)> = map.values().collect();
-    rows.sort_by(|a, b| match (a.1, b.1) {
+    map: &HashMap<String, (String, String, Option<u8>, bool)>,
+) -> (String, Option<u8>, bool, String) {
+    let mut rows: Vec<&(String, String, Option<u8>, bool)> = map.values().collect();
+    rows.sort_by(|a, b| match (a.2, b.2) {
         (Some(pa), Some(pb)) => pa.cmp(&pb).then_with(|| a.0.cmp(&b.0)),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -1028,23 +825,26 @@ fn summarize_cache(
     });
 
     let featured = rows.first().copied();
-    let pct = featured.and_then(|r| r.1);
-    let chg = featured.map(|r| r.2).unwrap_or(false);
+    let cat = featured
+        .map(|r| r.1.clone())
+        .unwrap_or_else(|| "mouse".to_string());
+    let pct = featured.and_then(|r| r.2);
+    let chg = featured.map(|r| r.3).unwrap_or(false);
 
     if rows.is_empty() {
-        return (None, false, "LumenHID 外设电量（暂未扫描到外设）".to_string());
+        return (cat, None, false, "LumenHID 外设电量（暂未扫描到外设）".to_string());
     }
 
     let mut lines = Vec::with_capacity(rows.len() + 1);
     lines.push("LumenHID 外设电量".to_string());
-    for (name, p, c) in rows.iter().take(5) {
+    for (name, _, p, c) in rows.iter().take(5) {
         let pct_str = match p {
             Some(v) => format!("{v}%{}", if *c { " ⚡" } else { "" }),
             None => "有线/未知".to_string(),
         };
         lines.push(format!("{name}: {pct_str}"));
     }
-    (pct, chg, lines.join("\n"))
+    (cat, pct, chg, lines.join("\n"))
 }
 
 pub fn handle_tray_menu_event(app: &tauri::AppHandle, menu_id: &str) {
@@ -1064,7 +864,7 @@ pub fn handle_tray_menu_event(app: &tauri::AppHandle, menu_id: &str) {
                 let mut settings = load_settings(&dir);
                 settings.enabled = true;
                 settings.display_mode = if settings.display_mode == "tray" {
-                    "capsule".to_string()
+                    "taskbar".to_string()
                 } else {
                     "tray".to_string()
                 };
@@ -1081,11 +881,29 @@ pub fn handle_tray_menu_event(app: &tauri::AppHandle, menu_id: &str) {
     }
 }
 
-fn ensure_hub_window_created(
-    app: &tauri::AppHandle,
-    settings: &TaskbarHubSettings,
-    show_immediately: bool,
-) -> Result<WebviewWindow, String> {
+fn ensure_strip_callbacks(app: &tauri::AppHandle) {
+    let app_click = app.clone();
+    let app_menu = app.clone();
+    native_taskbar_strip::set_callbacks(
+        move |center_x| {
+            if now_ms().saturating_sub(LAST_COLLAPSE_MS.load(Ordering::Acquire)) < 260 {
+                return;
+            }
+            let next_expanded = !is_hub_expanded();
+            LAST_ANCHOR_CLICK_X.store(center_x, Ordering::Release);
+            let _ = set_hub_expanded(&app_click, next_expanded, None);
+        },
+        move |action| match action {
+            "open_main" => handle_tray_menu_event(&app_menu, MENU_OPEN_MAIN),
+            "refresh" => handle_tray_menu_event(&app_menu, MENU_REFRESH),
+            "switch_to_tray" => handle_tray_menu_event(&app_menu, MENU_TOGGLE_MODE),
+            "exit" => handle_tray_menu_event(&app_menu, MENU_EXIT),
+            _ => {}
+        },
+    );
+}
+
+fn ensure_hub_window_created(app: &tauri::AppHandle) -> Result<WebviewWindow, String> {
     if let Some(existing) = app.get_webview_window(HUB_WINDOW_LABEL) {
         return Ok(existing);
     }
@@ -1098,7 +916,7 @@ fn ensure_hub_window_created(
         WebviewUrl::App("index.html?view=battery-hub".into()),
     )
     .title("LumenHID 外设电量")
-    .inner_size(COLLAPSED_WIDTH_LOGICAL as f64, COLLAPSED_HEIGHT_LOGICAL as f64)
+    .inner_size(EXPANDED_WIDTH_LOGICAL as f64, DEFAULT_EXPANDED_HEIGHT_LOGICAL as f64)
     .decorations(false)
     .transparent(true)
     .shadow(false)
@@ -1108,17 +926,9 @@ fn ensure_hub_window_created(
     .focused(false)
     .visible(false)
     .build()
-    .map_err(|e| format!("创建任务栏电量窗口失败: {e}"))?;
+    .map_err(|e| format!("创建任务栏电量面板失败: {e}"))?;
 
-    if settings.display_mode == "capsule" {
-        apply_capsule_geometry(app, &win, settings, false, None);
-        if show_immediately && !win_api::is_fullscreen_app_active(0) {
-            let _ = win.show();
-            promote_window_topmost(&win);
-        }
-    } else {
-        apply_tray_popover_geometry(app, &win, None, None);
-    }
+    apply_popover_geometry(app, &win, None, None);
 
     let app_handle = app.clone();
     win.on_window_event(move |event| match event {
@@ -1144,48 +954,33 @@ pub fn sync_hub_presentation(
     app: &tauri::AppHandle,
     settings: &TaskbarHubSettings,
 ) -> Result<(), String> {
-    ensure_capsule_guard_loop(app);
-
     if !settings.enabled {
-        HIDDEN_FOR_FULLSCREEN.store(false, Ordering::Release);
+        native_taskbar_strip::stop();
         remove_tray_icon(app);
         close_hub_window(app);
         return Ok(());
     }
 
+    ensure_strip_callbacks(app);
+
     if settings.display_mode == "tray" {
-        HIDDEN_FOR_FULLSCREEN.store(false, Ordering::Release);
+        native_taskbar_strip::stop();
         ensure_tray_icon(app)?;
-        let win = ensure_hub_window_created(app, settings, false)?;
-        if is_hub_expanded() {
-            let click_x = LAST_TRAY_CLICK_X.load(Ordering::Acquire);
-            let caret = apply_tray_popover_geometry(
-                app,
-                &win,
-                (click_x > 0).then_some(click_x),
-                None,
-            );
-            let _ = win.show();
-            dispatch_hub_state(app, true, "tray", Some(caret));
-        } else {
-            let _ = win.hide();
-            dispatch_hub_state(app, false, "tray", None);
-        }
     } else {
         remove_tray_icon(app);
-        let win = ensure_hub_window_created(app, settings, true)?;
-        let fullscreen = win_api::is_fullscreen_app_active(0);
-        if fullscreen {
-            HIDDEN_FOR_FULLSCREEN.store(true, Ordering::Release);
-            HUB_EXPANDED.store(false, Ordering::Release);
-            let _ = win.hide();
-        } else {
-            HIDDEN_FOR_FULLSCREEN.store(false, Ordering::Release);
-            apply_capsule_geometry(app, &win, settings, is_hub_expanded(), None);
-            let _ = win.show();
-            promote_window_topmost(&win);
-            dispatch_hub_state(app, is_hub_expanded(), "capsule", None);
-        }
+        native_taskbar_strip::start_or_update(current_strip_state(true));
+    }
+
+    let win = ensure_hub_window_created(app)?;
+    if is_hub_expanded() {
+        let click_x = LAST_ANCHOR_CLICK_X.load(Ordering::Acquire);
+        let caret =
+            apply_popover_geometry(app, &win, (click_x > 0).then_some(click_x), None);
+        let _ = win.show();
+        dispatch_hub_state(app, true, &settings.display_mode, Some(caret));
+    } else {
+        let _ = win.hide();
+        dispatch_hub_state(app, false, &settings.display_mode, None);
     }
 
     Ok(())
@@ -1209,36 +1004,22 @@ pub fn set_hub_expanded(
 
     HUB_EXPANDED.store(expanded, Ordering::Release);
     LAST_EXPAND_TOGGLE_MS.store(now_ms(), Ordering::Release);
+    if !expanded {
+        LAST_COLLAPSE_MS.store(now_ms(), Ordering::Release);
+    }
 
-    let win = ensure_hub_window_created(app, &settings, expanded || settings.display_mode == "capsule")?;
-
-    if settings.display_mode == "tray" {
-        if expanded {
-            let click_x = LAST_TRAY_CLICK_X.load(Ordering::Acquire);
-            let caret = apply_tray_popover_geometry(
-                app,
-                &win,
-                (click_x > 0).then_some(click_x),
-                panel_height,
-            );
-            let _ = win.show();
-            promote_window_topmost(&win);
-            let _ = win.set_focus();
-            dispatch_hub_state(app, true, "tray", Some(caret));
-        } else {
-            let _ = win.hide();
-            dispatch_hub_state(app, false, "tray", None);
-        }
+    let win = ensure_hub_window_created(app)?;
+    if expanded {
+        let click_x = LAST_ANCHOR_CLICK_X.load(Ordering::Acquire);
+        let caret =
+            apply_popover_geometry(app, &win, (click_x > 0).then_some(click_x), panel_height);
+        let _ = win.show();
+        promote_window_topmost(&win);
+        let _ = win.set_focus();
+        dispatch_hub_state(app, true, &settings.display_mode, Some(caret));
     } else {
-        apply_capsule_geometry(app, &win, &settings, expanded, panel_height);
-        if !HIDDEN_FOR_FULLSCREEN.load(Ordering::Acquire) {
-            let _ = win.show();
-            promote_window_topmost(&win);
-            if expanded {
-                let _ = win.set_focus();
-            }
-        }
-        dispatch_hub_state(app, expanded, "capsule", None);
+        let _ = win.hide();
+        dispatch_hub_state(app, false, &settings.display_mode, None);
     }
 
     Ok(expanded)
@@ -1278,6 +1059,7 @@ pub fn open_device_from_hub(
 
 pub fn request_full_exit(app: &tauri::AppHandle) {
     mark_allow_exit();
+    native_taskbar_strip::stop();
     remove_tray_icon(app);
     close_hub_window(app);
     app.exit(0);
@@ -1291,7 +1073,7 @@ mod tests {
     fn settings_sanitize_clamps_bounds_and_normalizes_enums() {
         let dirty = TaskbarHubSettings {
             enabled: true,
-            display_mode: "floating-weird".to_string(),
+            display_mode: "capsule".to_string(), // legacy capsule upgrades smoothly to native taskbar
             strategy: "unexpected".to_string(),
             refresh_interval_secs: 42,
             keep_running_on_close: true,
@@ -1300,14 +1082,14 @@ mod tests {
             theme: "neon".to_string(),
         };
         let clean = dirty.sanitized();
-        assert_eq!(clean.display_mode, "tray");
+        assert_eq!(clean.display_mode, "taskbar");
         assert_eq!(clean.strategy, "lowest");
         assert_eq!(clean.refresh_interval_secs, 30);
         assert_eq!(clean.offset_right_px, 900);
         assert_eq!(clean.theme, "auto");
 
-        let capsule = TaskbarHubSettings {
-            display_mode: "capsule".to_string(),
+        let tray = TaskbarHubSettings {
+            display_mode: "tray".to_string(),
             strategy: "carousel".to_string(),
             refresh_interval_secs: 15,
             offset_right_px: 10,
@@ -1315,11 +1097,11 @@ mod tests {
             ..Default::default()
         }
         .sanitized();
-        assert_eq!(capsule.display_mode, "capsule");
-        assert_eq!(capsule.strategy, "carousel");
-        assert_eq!(capsule.refresh_interval_secs, 15);
-        assert_eq!(capsule.offset_right_px, 40);
-        assert_eq!(capsule.theme, "dark");
+        assert_eq!(tray.display_mode, "tray");
+        assert_eq!(tray.strategy, "carousel");
+        assert_eq!(tray.refresh_interval_secs, 15);
+        assert_eq!(tray.offset_right_px, 40);
+        assert_eq!(tray.theme, "dark");
     }
 
     #[test]
@@ -1329,14 +1111,14 @@ mod tests {
 
         let initial = load_settings(&dir);
         assert!(!initial.enabled);
-        assert_eq!(initial.display_mode, "tray");
+        assert_eq!(initial.display_mode, "taskbar");
         assert_eq!(initial.refresh_interval_secs, 30);
 
         let saved = save_settings(
             &dir,
             TaskbarHubSettings {
                 enabled: true,
-                display_mode: "capsule".to_string(),
+                display_mode: "tray".to_string(),
                 strategy: "carousel".to_string(),
                 refresh_interval_secs: 60,
                 keep_running_on_close: false,
@@ -1348,52 +1130,11 @@ mod tests {
         .expect("save settings succeeds");
 
         assert!(saved.enabled);
-        assert_eq!(saved.display_mode, "capsule");
+        assert_eq!(saved.display_mode, "tray");
         let reloaded = load_settings(&dir);
         assert_eq!(reloaded, saved);
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn compute_hub_rect_preserves_bottom_right_anchor_across_dpi_scales() {
-        for scale in [1.0_f64, 1.25, 1.5, 2.0] {
-            let screen_w = (1920.0 * scale).round() as i32;
-            let screen_h = (1080.0 * scale).round() as i32;
-            let tb_h = (48.0 * scale).round() as i32;
-            let taskbar = WinRect {
-                left: 0,
-                top: screen_h - tb_h,
-                right: screen_w,
-                bottom: screen_h,
-            };
-
-            let (cx, cy, cw, ch) = compute_hub_rect(
-                taskbar,
-                screen_w,
-                screen_h,
-                scale,
-                220,
-                false,
-                DEFAULT_EXPANDED_HEIGHT_LOGICAL,
-            );
-            let (ex, ey, ew, eh) = compute_hub_rect(
-                taskbar,
-                screen_w,
-                screen_h,
-                scale,
-                220,
-                true,
-                DEFAULT_EXPANDED_HEIGHT_LOGICAL,
-            );
-
-            assert_eq!(cx + cw as i32, ex + ew as i32);
-            assert_eq!(cy + ch as i32, ey + eh as i32);
-            assert!(ew > cw);
-            assert!(eh > ch);
-            assert!(ex >= 0);
-            assert!(ey >= 0);
-        }
     }
 
     #[test]
@@ -1431,15 +1172,18 @@ mod tests {
             assert_eq!(img.width(), 32);
             assert_eq!(img.height(), 32);
             assert_eq!(img.rgba().len(), 32 * 32 * 4);
-            // Center-ish glyph area or badge interior should have non-zero alpha
             let center_idx = (16 * 32 + 16) * 4;
             assert!(img.rgba()[center_idx + 3] > 200);
         }
 
-        // Low battery (4%) uses crimson R > G interior
+        // Strict < 5% low battery (4%) uses crimson R > G interior
         let low = render_tray_battery_icon(Some(4), false);
         let bg_idx = (5 * 32 + 5) * 4;
         assert!(low.rgba()[bg_idx] > low.rgba()[bg_idx + 1] + 100);
+
+        // >= 5% (18%) uses teal green G >= R
+        let normal = render_tray_battery_icon(Some(18), false);
+        assert!(normal.rgba()[bg_idx + 1] > normal.rgba()[bg_idx]);
 
         // Charging uses emerald green + top-right yellow dot
         let chg = render_tray_battery_icon(Some(50), true);

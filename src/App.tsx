@@ -649,17 +649,17 @@ export default function App() {
       setHubSettings(res.data);
       showNotice(
         res.data.enabled
-          ? res.data.display_mode === 'capsule'
-            ? '已开启任务栏悬浮胶囊（全屏时自动隐藏）'
-            : '已添加到 Windows 原生系统托盘（可从托盘拖出永久常驻，零页签遮挡）'
+          ? res.data.display_mode === 'tray'
+            ? '已切换为 Windows 原生系统托盘数字徽章（可从 ^ 拖出固定）'
+            : '已挂载原生任务栏电量条（自动贴合托盘区左侧，全屏原生隐藏，支持左键直达详情）'
           : '已关闭任务栏电量驻留'
       );
     });
   };
 
-  const handleChangeHubDisplayMode = (mode: 'tray' | 'capsule') => {
+  const handleChangeHubDisplayMode = (mode: 'taskbar' | 'tray') => {
     if (!isTauriRuntime()) {
-      showNotice('桌面便携版 EXE 支持切换原生系统托盘或悬浮胶囊样式');
+      showNotice('桌面便携版 EXE 支持切换原生任务栏电量条或系统托盘徽章样式');
       return;
     }
     const base: TaskbarHubSettings = hubSettings ?? {
@@ -680,8 +680,8 @@ export default function App() {
       setHubSettings(res.data);
       showNotice(
         res.data.display_mode === 'tray'
-          ? '已切换为原生系统托盘徽章（零页签遮挡，全屏原生隐藏）'
-          : '已切换为任务栏悬浮胶囊（全屏自动隐藏）'
+          ? '已切换为系统托盘数字徽章（零页签遮挡，全屏原生隐藏）'
+          : '已切换为原生任务栏电量条（>=5% 无底色融入底栏，<5% 红框警示，全屏原生隐藏）'
       );
     });
   };
@@ -992,17 +992,17 @@ export default function App() {
                   : 'border-[#DCE5E4] bg-white text-[#586370] hover:bg-[#F0F3F6] hover:text-[#181C20]'
               }`}
               title={
-                hubSettings?.display_mode === 'capsule'
-                  ? '以悬浮胶囊驻留任务栏（全屏自动隐藏）'
-                  : '以原生系统托盘数字徽章驻留右下角（零页签遮挡）'
+                hubSettings?.display_mode === 'tray'
+                  ? '以原生系统托盘数字徽章驻留右下角（零页签遮挡）'
+                  : '原生嵌入任务栏托盘左侧（全屏随任务栏自动隐藏，点击直达详情）'
               }
             >
               <BatteryCharging className="h-3.5 w-3.5 text-[#2B6B68]" />
               <span>
                 {hubSettings?.enabled
-                  ? hubSettings.display_mode === 'capsule'
-                    ? '已驻留悬浮胶囊'
-                    : '已驻留系统托盘'
+                  ? hubSettings.display_mode === 'tray'
+                    ? '已驻留系统托盘'
+                    : '已挂载原生底栏'
                   : '添加到任务栏 Hub'}
               </span>
             </button>

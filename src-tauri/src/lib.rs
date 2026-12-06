@@ -1,6 +1,7 @@
 mod audio_reactive;
 mod hid_protocol;
 mod keyboard_engine;
+mod native_taskbar_strip;
 mod protocols;
 mod safety;
 mod taskbar_hub;
@@ -1061,11 +1062,12 @@ async fn set_taskbar_hub_expanded(
 #[tauri::command]
 async fn update_tray_battery_summary(
     app: tauri::AppHandle,
+    category: Option<String>,
     percent: Option<u8>,
     charging: bool,
     tooltip: String,
 ) -> Result<(), String> {
-    taskbar_hub::update_tray_battery(&app, percent, charging, &tooltip);
+    taskbar_hub::update_tray_battery(&app, category.as_deref(), percent, charging, &tooltip);
     Ok(())
 }
 
@@ -1198,6 +1200,7 @@ pub fn run() {
 
     app.run(|_app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            native_taskbar_strip::stop();
             protocols::keyboard_rgb::shutdown();
             keyboard_engine::shutdown();
         }

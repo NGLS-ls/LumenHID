@@ -57,7 +57,7 @@ interface DevicesViewProps {
   onToggleReadonlyMode?: (enabled: boolean) => void;
   onEmergencyStopKeyboard?: () => void;
   onToggleTaskbarHub?: (enabled: boolean) => void;
-  onChangeHubDisplayMode?: (mode: 'tray' | 'capsule') => void;
+  onChangeHubDisplayMode?: (mode: 'taskbar' | 'tray') => void;
 }
 
 const PROTOCOL_FILTERS: { id: ProtocolFilter; label: string }[] = [
@@ -622,14 +622,14 @@ export function DevicesView({
                     }`}
                   >
                     {hubSettings?.enabled
-                      ? hubSettings.display_mode === 'capsule'
-                        ? '悬浮胶囊已开启'
-                        : '原生系统托盘已开启'
+                      ? hubSettings.display_mode === 'tray'
+                        ? '系统托盘徽章已开启'
+                        : '原生底栏电量条已挂载'
                       : '未启用'}
                   </span>
                 </div>
                 <p className="mt-1 text-xs text-[#586370]">
-                  推荐「原生系统托盘」：直接嵌入右下角系统通知区域（实时显示最低电量数字徽章），绝不遮挡任务栏应用页签，全屏看视频或游戏时原生隐藏；首次可将图标从托盘「^」中拖出固定。
+                  默认「原生底栏电量条」直接子窗口挂载在任务栏托盘左侧（全屏随任务栏原生隐藏）；电量 ≥5% 去掉底色纯透明融入任务栏，低于 5% 自动切换红色警示胶囊，点击电量条即可展开详情并直达设置页。
                 </p>
               </div>
             </div>
@@ -643,25 +643,25 @@ export function DevicesView({
                 >
                   <button
                     type="button"
-                    onClick={() => onChangeHubDisplayMode('tray')}
+                    onClick={() => onChangeHubDisplayMode('taskbar')}
                     className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                      (hubSettings?.display_mode ?? 'tray') === 'tray'
+                      (hubSettings?.display_mode ?? 'taskbar') !== 'tray'
                         ? 'bg-white text-[#181C20] shadow-xs'
                         : 'text-[#586370] hover:text-[#181C20]'
                     }`}
                   >
-                    原生系统托盘
+                    原生底栏电量条
                   </button>
                   <button
                     type="button"
-                    onClick={() => onChangeHubDisplayMode('capsule')}
+                    onClick={() => onChangeHubDisplayMode('tray')}
                     className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                      hubSettings?.display_mode === 'capsule'
+                      hubSettings?.display_mode === 'tray'
                         ? 'bg-white text-[#181C20] shadow-xs'
                         : 'text-[#586370] hover:text-[#181C20]'
                     }`}
                   >
-                    悬浮胶囊
+                    系统托盘徽章
                   </button>
                 </div>
               )}
