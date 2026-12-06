@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Battery,
+  BatteryCharging,
   Bluetooth,
   Download,
   Headphones,
@@ -36,6 +37,7 @@ import {
   type ChassisRgbCapabilities,
   type KeyboardEngineStatus,
   type SafetyStatus,
+  type TaskbarHubSettings,
 } from '../services/deviceBridge';
 
 interface DevicesViewProps {
@@ -45,6 +47,7 @@ interface DevicesViewProps {
   safetyStatus?: SafetyStatus | null;
   keyboardEngineStatus?: KeyboardEngineStatus | null;
   chassisRgb?: ChassisRgbCapabilities | null;
+  hubSettings?: TaskbarHubSettings | null;
   onSelectDeviceAndOpen: (device: PeripheralDevice, section: NavSection) => void;
   onOpenChassisLighting?: () => void;
   onRefreshDevices: () => Promise<void>;
@@ -53,6 +56,7 @@ interface DevicesViewProps {
   onImportProfile: (rawJson: string) => { ok: boolean; message: string };
   onToggleReadonlyMode?: (enabled: boolean) => void;
   onEmergencyStopKeyboard?: () => void;
+  onToggleTaskbarHub?: (enabled: boolean) => void;
 }
 
 const PROTOCOL_FILTERS: { id: ProtocolFilter; label: string }[] = [
@@ -135,6 +139,7 @@ export function DevicesView({
   safetyStatus,
   keyboardEngineStatus,
   chassisRgb,
+  hubSettings,
   onSelectDeviceAndOpen,
   onOpenChassisLighting,
   onRefreshDevices,
@@ -143,6 +148,7 @@ export function DevicesView({
   onImportProfile,
   onToggleReadonlyMode,
   onEmergencyStopKeyboard,
+  onToggleTaskbarHub,
 }: DevicesViewProps) {
   const [protocolFilter, setProtocolFilter] = useState<ProtocolFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -587,6 +593,51 @@ export function DevicesView({
             >
               <Sparkles className="h-3.5 w-3.5" />
               <span>进入主机灯控</span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Taskbar Battery Hub Capsule Toggle Card */}
+      {onToggleTaskbarHub && (
+        <section className="rounded-2xl border border-[#DCE5E4] bg-white p-5">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#EBF3F2] text-[#1D4E4C]">
+                <BatteryCharging className="h-4.5 w-4.5" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-[#181C20]">任务栏电量胶囊 Hub</h2>
+                  <span
+                    className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                      hubSettings?.enabled
+                        ? 'bg-[#EBF3F2] text-[#1D4E4C]'
+                        : 'bg-[#F0F3F6] text-[#586370]'
+                    }`}
+                  >
+                    {hubSettings?.enabled ? '已常驻任务栏右侧' : '未启用'}
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-[#586370]">
+                  在 Windows 任务栏常驻紧凑电量胶囊（仅展示最低电量设备图标与百分比），点击展开全部外设电量，并可点击任意设备直达其设置界面。
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(hubSettings?.enabled)}
+              onClick={() => onToggleTaskbarHub(!hubSettings?.enabled)}
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                hubSettings?.enabled
+                  ? 'border-[#2B6B68] bg-[#2B6B68] text-white hover:bg-[#215452]'
+                  : 'border-[#C4DCD9] bg-[#EBF3F2] text-[#1D4E4C] hover:bg-[#DCEBE9]'
+              }`}
+            >
+              <BatteryCharging className="h-3.5 w-3.5" />
+              <span>{hubSettings?.enabled ? '关闭任务栏 Hub' : '添加到任务栏 Hub'}</span>
             </button>
           </div>
         </section>

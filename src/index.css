@@ -27,6 +27,14 @@
     -moz-osx-font-smoothing: grayscale;
   }
 
+  html.lumen-hub-window,
+  html.lumen-hub-window body,
+  html.lumen-hub-window #root {
+    background: transparent !important;
+    background-color: transparent !important;
+    overflow: hidden !important;
+  }
+
   button,
   [role="button"] {
     cursor: pointer;

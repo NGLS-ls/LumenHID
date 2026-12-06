@@ -283,3 +283,41 @@ test('profile JSON export and import validates schema cleanly', () => {
   const broken = parseAndValidateProfile('not-json');
   assert.equal(broken.ok, false);
 });
+
+import {
+  categoryToNavSection,
+  getBatteryVisualLevel,
+  pickFeaturedCapsuleDevice,
+  sortDevicesByBattery,
+} from './taskbarHub';
+
+test('taskbarHub helpers sort lowest battery first, cycle carousel, and route device categories', () => {
+  const mixed: PeripheralDevice[] = [
+    { ...FIXTURE_DEVICES[2], batteryPercent: 72 },
+    { ...FIXTURE_DEVICES[0], batteryPercent: 64 },
+    { ...FIXTURE_DEVICES[1], batteryPercent: 18, charging: false },
+    { ...FIXTURE_DEVICES[0], id: 'wired-kb', name: 'Wired', batteryPercent: null, batterySource: 'wired' },
+  ];
+
+  const sorted = sortDevicesByBattery(mixed);
+  assert.equal(sorted[0].batteryPercent, 18);
+  assert.equal(sorted[1].batteryPercent, 64);
+  assert.equal(sorted[2].batteryPercent, 72);
+  assert.equal(sorted[3].id, 'wired-kb');
+
+  const lowest = pickFeaturedCapsuleDevice(mixed, 'lowest', 0);
+  assert.equal(lowest?.batteryPercent, 18);
+
+  const carousel1 = pickFeaturedCapsuleDevice(mixed, 'carousel', 1);
+  assert.equal(carousel1?.batteryPercent, 64);
+
+  assert.equal(getBatteryVisualLevel(18, false), 'low');
+  assert.equal(getBatteryVisualLevel(18, true), 'charging');
+  assert.equal(getBatteryVisualLevel(35, false), 'warn');
+  assert.equal(getBatteryVisualLevel(80, false), 'good');
+  assert.equal(getBatteryVisualLevel(null, false), 'unknown');
+
+  assert.equal(categoryToNavSection('mouse'), 'mouse');
+  assert.equal(categoryToNavSection('keyboard'), 'keyboard');
+  assert.equal(categoryToNavSection('headset'), 'audio');
+});

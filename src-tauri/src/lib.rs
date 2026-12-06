@@ -3,6 +3,7 @@ mod hid_protocol;
 mod keyboard_engine;
 mod protocols;
 mod safety;
+mod taskbar_hub;
 mod telemetry_daemon;
 mod updater;
 mod vendor_protocols;
@@ -44,14 +45,15 @@ fn active_chassis_rgb_cfg_lock() -> &'static Mutex<Option<serde_json::Value>> {
 
 fn make_telemetry_callback(app: tauri::AppHandle) -> TelemetryCallback {
     Arc::new(move |payload: TelemetryEvent| {
-        if let (Some(win), Ok(json)) = (
-            app.get_webview_window("main"),
-            serde_json::to_string(&payload),
-        ) {
+        if let Ok(json) = serde_json::to_string(&payload) {
             let js = format!(
                 "window.dispatchEvent(new CustomEvent('lumen-telemetry', {{ detail: {json} }}));"
             );
-            let _ = win.eval(&js);
+            for label in ["main", taskbar_hub::HUB_WINDOW_LABEL] {
+                if let Some(win) = app.get_webview_window(label) {
+                    let _ = win.eval(&js);
+                }
+            }
         }
     })
 }
@@ -748,6 +750,7 @@ async fn download_and_apply_update(
 
     let res = updater::download_and_apply_update(&dir, &update, Some(cb)).await?;
     if res.will_restart {
+        taskbar_hub::mark_allow_exit();
         let app_for_exit = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -994,6 +997,92 @@ async fn reset_keyboard_rgb_default(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn get_taskbar_hub_settings() -> Result<taskbar_hub::TaskbarHubSettings, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dir = portable_data_dir()?;
+        Ok(taskbar_hub::load_settings(&dir))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_taskbar_hub_settings(
+    app: tauri::AppHandle,
+    settings: taskbar_hub::TaskbarHubSettings,
+) -> Result<taskbar_hub::TaskbarHubSettings, String> {
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let dir = portable_data_dir()?;
+        let saved = taskbar_hub::save_settings(&dir, settings)?;
+        taskbar_hub::sync_autostart(saved.auto_start);
+        Ok::<_, String>(saved)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if saved.enabled {
+        taskbar_hub::ensure_hub_window(&app, &saved)?;
+        taskbar_hub::refresh_hub_geometry_if_open(&app, &saved);
+    } else {
+        taskbar_hub::close_hub_window(&app);
+    }
+    taskbar_hub::broadcast_settings(&app, &saved);
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn set_taskbar_hub_enabled(
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<taskbar_hub::TaskbarHubSettings, String> {
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let dir = portable_data_dir()?;
+        let mut settings = taskbar_hub::load_settings(&dir);
+        settings.enabled = enabled;
+        taskbar_hub::save_settings(&dir, settings)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if saved.enabled {
+        taskbar_hub::ensure_hub_window(&app, &saved)?;
+    } else {
+        taskbar_hub::close_hub_window(&app);
+    }
+    taskbar_hub::broadcast_settings(&app, &saved);
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn set_taskbar_hub_expanded(
+    app: tauri::AppHandle,
+    expanded: bool,
+    panel_height: Option<u32>,
+) -> Result<bool, String> {
+    taskbar_hub::set_hub_expanded(&app, expanded, panel_height)
+}
+
+#[tauri::command]
+async fn open_device_from_hub(
+    app: tauri::AppHandle,
+    device_id: String,
+    category: String,
+) -> Result<(), String> {
+    taskbar_hub::open_device_from_hub(&app, &device_id, &category)
+}
+
+#[tauri::command]
+async fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    taskbar_hub::show_main_window(&app)
+}
+
+#[tauri::command]
+async fn exit_application(app: tauri::AppHandle) -> Result<(), String> {
+    taskbar_hub::request_full_exit(&app);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -1003,6 +1092,33 @@ pub fn run() {
                 (app.get_webview_window("main"), app.default_window_icon())
             {
                 let _ = window.set_icon(icon.clone());
+            }
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                let app_for_close = app.handle().clone();
+                main_win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if let Ok(dir) = portable_data_dir() {
+                            if taskbar_hub::should_hide_main_on_close(&dir) {
+                                api.prevent_close();
+                                if let Some(mw) = app_for_close.get_webview_window("main") {
+                                    let _ = mw.hide();
+                                }
+                                let settings = taskbar_hub::load_settings(&dir);
+                                if settings.enabled {
+                                    let _ = taskbar_hub::ensure_hub_window(&app_for_close, &settings);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            if let Ok(dir) = portable_data_dir() {
+                let settings = taskbar_hub::load_settings(&dir);
+                if settings.enabled {
+                    let _ = taskbar_hub::ensure_hub_window(app.handle(), &settings);
+                }
             }
 
             let handle = app.handle().clone();
@@ -1056,6 +1172,13 @@ pub fn run() {
             list_audio_sources,
             apply_keyboard_rgb_config,
             reset_keyboard_rgb_default,
+            get_taskbar_hub_settings,
+            save_taskbar_hub_settings,
+            set_taskbar_hub_enabled,
+            set_taskbar_hub_expanded,
+            open_device_from_hub,
+            show_main_window,
+            exit_application,
         ])
         .build(tauri::generate_context!())
         .expect("error while building LumenHID Tauri application");

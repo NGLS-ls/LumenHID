@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowUpCircle, Lock, Menu, Save, Unlock } from 'lucide-react';
+import { ArrowUpCircle, BatteryCharging, Lock, Menu, Save, Unlock } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { DevicesView } from './components/DevicesView';
 import { MouseView } from './components/MouseView';
@@ -28,6 +28,7 @@ import type {
   PeripheralDevice,
 } from './types/peripheral';
 import { parseAndValidateProfile, serializeProfile } from './utils/deviceEngine';
+import { categoryToNavSection } from './utils/taskbarHub';
 import {
   applyHeadsetLed,
   applyKeyboardRgbConfig,
@@ -39,6 +40,7 @@ import {
   getKeyboardEngineStatus,
   getKeyboardRgbCapabilities,
   getSafetyStatus,
+  getTaskbarHubSettings,
   getThxStatus,
   getUpdaterSettings,
   isTauriRuntime,
@@ -57,6 +59,7 @@ import {
   scanNativeWindowsDevices,
   setKeyboardEngineEnabled,
   setReadonlyMode,
+  setTaskbarHubEnabled,
   syncAudioHardware,
   syncChassisRgbHardware,
   syncKeyboardHardware,
@@ -68,6 +71,7 @@ import {
   type KeyboardEngineStatus,
   type KeyboardRgbCapabilities,
   type SafetyStatus,
+  type TaskbarHubSettings,
   type TelemetryEventPayload,
   type ThxStatus,
   type UpdateCheckResult,
@@ -177,6 +181,7 @@ export default function App() {
   const [thxStatus, setThxStatus] = useState<ThxStatus | null>(null);
   const [chassisRgb, setChassisRgb] = useState<ChassisRgbCapabilities | null>(null);
   const [safetyStatus, setSafetyStatus] = useState<SafetyStatus | null>(null);
+  const [hubSettings, setHubSettings] = useState<TaskbarHubSettings | null>(null);
   const [updaterSettings, setUpdaterSettings] = useState<UpdaterSettingsView | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -296,6 +301,9 @@ export default function App() {
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    void getTaskbarHubSettings().then((st) => {
+      if (st) setHubSettings(st);
+    });
     void getUpdaterSettings().then((st) => {
       if (st) setUpdaterSettings(st);
     });
@@ -307,11 +315,41 @@ export default function App() {
         setUpdateProgress(detail);
       }
     };
+    const onHubSettings = (ev: Event) => {
+      const detail = (ev as CustomEvent<TaskbarHubSettings>).detail;
+      if (detail) {
+        setHubSettings(detail);
+      }
+    };
+    const onHubNavigate = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ deviceId?: string; category?: PeripheralDevice['category'] }>)
+        .detail;
+      if (!detail) return;
+      const targetSection = categoryToNavSection(detail.category ?? 'mouse');
+      if (detail.deviceId) {
+        setActiveDeviceId(detail.deviceId);
+        setDevices((prev) => {
+          if (!prev.some((d) => d.id === detail.deviceId)) {
+            void scanNativeWindowsDevices().then((found) => {
+              if (found.length > 0) mergeScannedDevices(found);
+            });
+          }
+          return prev;
+        });
+      }
+      setActiveSection(targetSection);
+      showNotice(`已定位至 ${SECTION_BREADCRUMBS[targetSection]}`);
+    };
+
     window.addEventListener('lumen-update-progress', onUpdateProgress);
+    window.addEventListener('lumen-hub-settings', onHubSettings);
+    window.addEventListener('lumen-hub-navigate', onHubNavigate);
     return () => {
       window.removeEventListener('lumen-update-progress', onUpdateProgress);
+      window.removeEventListener('lumen-hub-settings', onHubSettings);
+      window.removeEventListener('lumen-hub-navigate', onHubNavigate);
     };
-  }, [handleCheckUpdate]);
+  }, [handleCheckUpdate, mergeScannedDevices, showNotice]);
 
   const handleApplyUpdate = async () => {
     if (!updateInfo) return;
@@ -576,6 +614,25 @@ export default function App() {
             : '已解除只读安全模式：已放行白名单设备的防变砖安全写通道'
         );
       }
+    });
+  };
+
+  const handleToggleTaskbarHub = (enabled: boolean) => {
+    if (!isTauriRuntime()) {
+      showNotice('桌面便携版 EXE 可在 Windows 任务栏常驻电量胶囊 Hub');
+      return;
+    }
+    void setTaskbarHubEnabled(enabled).then((res) => {
+      if (!res.ok) {
+        showNotice(res.error);
+        return;
+      }
+      setHubSettings(res.data);
+      showNotice(
+        res.data.enabled
+          ? '已添加至任务栏 Hub（显示最低电量外设图标与百分比）'
+          : '已关闭任务栏电量胶囊'
+      );
     });
   };
 
@@ -877,6 +934,22 @@ export default function App() {
             <button
               type="button"
               role="switch"
+              aria-checked={Boolean(hubSettings?.enabled)}
+              onClick={() => handleToggleTaskbarHub(!hubSettings?.enabled)}
+              className={`hidden md:inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                hubSettings?.enabled
+                  ? 'border-[#2B6B68] bg-[#EBF3F2] text-[#1D4E4C] hover:bg-[#DCEBE9]'
+                  : 'border-[#DCE5E4] bg-white text-[#586370] hover:bg-[#F0F3F6] hover:text-[#181C20]'
+              }`}
+              title="在 Windows 任务栏右下角常驻外设电量胶囊"
+            >
+              <BatteryCharging className="h-3.5 w-3.5 text-[#2B6B68]" />
+              <span>{hubSettings?.enabled ? '已驻留任务栏' : '添加到任务栏 Hub'}</span>
+            </button>
+
+            <button
+              type="button"
+              role="switch"
               aria-checked={Boolean(safetyStatus?.readonly_mode)}
               onClick={() => handleToggleReadonlyMode(!safetyStatus?.readonly_mode)}
               className={`hidden sm:inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
@@ -915,6 +988,7 @@ export default function App() {
                 safetyStatus={safetyStatus}
                 keyboardEngineStatus={keyboardEngineStatus}
                 chassisRgb={chassisRgb}
+                hubSettings={hubSettings}
                 onSelectDeviceAndOpen={(dev, sec) => {
                   setActiveDeviceId(dev.id);
                   setActiveSection(sec);
@@ -926,6 +1000,7 @@ export default function App() {
                 onImportProfile={handleImportProfile}
                 onToggleReadonlyMode={handleToggleReadonlyMode}
                 onEmergencyStopKeyboard={handleEmergencyStopKeyboard}
+                onToggleTaskbarHub={handleToggleTaskbarHub}
               />
             )}
 

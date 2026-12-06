@@ -938,3 +938,67 @@ export async function resetKeyboardRgbDefault(): Promise<
 > {
   return invokeNativeResult<KeyboardRgbDispatchResult>('reset_keyboard_rgb_default');
 }
+
+export interface TaskbarHubSettings {
+  enabled: boolean;
+  strategy: 'lowest' | 'carousel' | string;
+  refresh_interval_secs: number;
+  keep_running_on_close: boolean;
+  auto_start: boolean;
+  offset_right_px: number;
+  theme: 'auto' | 'light' | 'dark' | string;
+}
+
+export async function getTaskbarHubSettings(): Promise<TaskbarHubSettings | null> {
+  if (!isTauriRuntime()) return null;
+  return invokeNativeCommand<TaskbarHubSettings>('get_taskbar_hub_settings');
+}
+
+export async function saveTaskbarHubSettings(
+  settings: TaskbarHubSettings
+): Promise<{ ok: true; data: TaskbarHubSettings } | { ok: false; error: string }> {
+  return invokeNativeResult<TaskbarHubSettings>('save_taskbar_hub_settings', {
+    settings,
+  });
+}
+
+export async function setTaskbarHubEnabled(
+  enabled: boolean
+): Promise<{ ok: true; data: TaskbarHubSettings } | { ok: false; error: string }> {
+  return invokeNativeResult<TaskbarHubSettings>('set_taskbar_hub_enabled', {
+    enabled,
+  });
+}
+
+export async function setTaskbarHubExpanded(
+  expanded: boolean,
+  panelHeight?: number
+): Promise<boolean | null> {
+  if (!isTauriRuntime()) return null;
+  return invokeNativeCommand<boolean>('set_taskbar_hub_expanded', {
+    expanded,
+    panelHeight: panelHeight ?? null,
+  });
+}
+
+export async function openDeviceFromHub(
+  deviceId: string,
+  category: string
+): Promise<{ ok: true; data: null } | { ok: false; error: string }> {
+  return invokeNativeResult<null>('open_device_from_hub', {
+    deviceId,
+    category,
+  });
+}
+
+export async function showMainWindow(): Promise<
+  { ok: true; data: null } | { ok: false; error: string }
+> {
+  return invokeNativeResult<null>('show_main_window');
+}
+
+export async function exitApplication(): Promise<
+  { ok: true; data: null } | { ok: false; error: string }
+> {
+  return invokeNativeResult<null>('exit_application');
+}
