@@ -131,6 +131,20 @@ export function Sidebar({
             <ul className="space-y-1.5">
               {devices.map((dev) => {
                 const selected = dev.id === activeDeviceId;
+                const isCharging =
+                  dev.connected &&
+                  dev.charging &&
+                  (dev.batteryPercent !== null || dev.batterySource !== 'wired');
+                const fillPct = Math.max(4, Math.min(100, dev.batteryPercent ?? 100));
+
+                const rowClass = isCharging
+                  ? selected
+                    ? 'bg-[#E3F6EC] text-[#181C20]'
+                    : 'bg-[#ECFDF5] text-[#181C20] hover:bg-[#E3F6EC]'
+                  : selected
+                    ? 'bg-[#F0F3F6] text-[#181C20]'
+                    : 'text-[#586370] hover:bg-[#F6F7F9] hover:text-[#181C20]';
+
                 return (
                   <li key={dev.id}>
                     <button
@@ -139,22 +153,35 @@ export function Sidebar({
                         onSelectDevice(dev);
                         onCloseMobile();
                       }}
-                      className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
-                        selected
-                          ? 'bg-[#F0F3F6] text-[#181C20]'
-                          : 'text-[#586370] hover:bg-[#F6F7F9] hover:text-[#181C20]'
-                      }`}
+                      className={`relative w-full overflow-hidden rounded-lg px-2.5 py-2 text-left transition-colors ${rowClass}`}
                     >
-                      <div className="flex items-center justify-between gap-2">
+                      {isCharging && (
+                        <span
+                          aria-hidden="true"
+                          className="lumen-sidebar-charge-level"
+                          style={{ width: `${fillPct}%` }}
+                        >
+                          <span className="lumen-sidebar-pour-column" />
+                        </span>
+                      )}
+                      <div className="relative z-10 flex items-center justify-between gap-2">
                         <span className="truncate text-[13px] font-medium">{dev.name}</span>
-                        <span className="font-mono text-[11px] tabular-nums text-[#2B6B68] shrink-0">
+                        <span
+                          className={`font-mono text-[11px] tabular-nums shrink-0 ${
+                            isCharging ? 'font-semibold text-[#15803D]' : 'text-[#2B6B68]'
+                          }`}
+                        >
                           {formatCompactBattery(dev)}
                         </span>
                       </div>
-                      <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[#84909D]">
+                      <div
+                        className={`relative z-10 mt-0.5 flex items-center gap-1.5 text-[11px] ${
+                          isCharging ? 'text-[#15803D]/80' : 'text-[#84909D]'
+                        }`}
+                      >
                         <span>{PROTOCOL_TEXT[dev.activeProtocol]}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{dev.connected ? '已连接' : '已断开'}</span>
+                        <span>{isCharging ? '充电中' : dev.connected ? '已连接' : '已断开'}</span>
                       </div>
                     </button>
                   </li>
