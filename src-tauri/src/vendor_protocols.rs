@@ -4,7 +4,7 @@
 use crate::protocols::hecate_g5max::{
     query_g5max_status, PID_G5MAX_WIRED, PID_G5MAX_WIRELESS, VID_HECATE,
 };
-use crate::protocols::inphic_in10::{PID_KP8K_DONGLE, VID_INPHIC};
+use crate::protocols::inphic_in10::{is_inphic_in10_pid, PID_IN10_WIRED, PID_KP8K_DONGLE, VID_INPHIC};
 use crate::telemetry_daemon::{
     ensure_inphic_listener, get_cached_inphic_telemetry, TelemetryCallback,
 };
@@ -50,8 +50,8 @@ pub struct VendorFingerprint {
 pub fn lookup_vendor_fingerprint(vid: u16, pid: u16, product_name: &str) -> Option<VendorFingerprint> {
     let lower = product_name.to_ascii_lowercase();
 
-    // 1. 英菲克 Inphic IN10 / KP 8K (VID 0x1D57 / PID 0xFA65)
-    if (vid == VID_INPHIC && pid == PID_KP8K_DONGLE)
+    // 1. 英菲克 Inphic IN10 / KP 8K (2.4G 0x1D57:0xFA65 / USB 有线 0x1D57:0xFA93)
+    if (vid == VID_INPHIC && is_inphic_in10_pid(pid))
         || (lower.contains("inphic") && (lower.contains("kp") || lower.contains("in10")))
     {
         return Some(VendorFingerprint {
@@ -60,7 +60,7 @@ pub fn lookup_vendor_fingerprint(vid: u16, pid: u16, product_name: &str) -> Opti
             category: "mouse",
             profile_id: "inphic_in10_8k",
             protocol_support: "native-full",
-            protocol_note: "已识别英菲克 IN10 / KP 8K (0x1D57:0xFA65)；已锁定 MI_02&COL03 遥测通道读取实时电量，并通过 MI_02&COL04 (64B 0x04 协议 + 双 ACK) 安全调校。",
+            protocol_note: "已识别英菲克 IN10 / KP 8K (0x1D57:0xFA65/FA93)；已锁定 MI_02&COL03 遥测通道读取实时电量与充电状态，并通过 MI_02&COL04 (64B 0x04 协议 + 双 ACK) 安全调校。",
             max_polling_hz: 8000,
         });
     }
@@ -373,8 +373,8 @@ impl CompositeAccumulator {
     fn record_channel_path(&mut self, path_str: &str, up: u16, u: u16) {
         let lower = path_str.to_ascii_lowercase();
 
-        // Inphic IN10 / KP 8K (0x1D57:0xFA65)
-        if self.vid == VID_INPHIC && self.pid == PID_KP8K_DONGLE {
+        // Inphic IN10 / KP 8K (0x1D57:0xFA65 wireless dongle or 0x1D57:0xFA93 USB wired)
+        if self.vid == VID_INPHIC && is_inphic_in10_pid(self.pid) {
             if (up == 0x000A && u == 0x0000) || lower.contains("mi_02&col03") {
                 if self.telemetry_path.is_none() {
                     self.telemetry_path = Some(path_str.to_string());
@@ -429,10 +429,28 @@ pub struct VendorBatteryProbeResult {
     pub dynamic_name: Option<String>,
 }
 
+/// Removes dormant wireless receiver / BT entries when the exact same physical peripheral
+/// is actively connected over USB wired mode (so only the live active transport is displayed).
+fn deduplicate_active_transports(grouped: &mut HashMap<(u16, u16), CompositeAccumulator>) {
+    // 1. Inphic IN10 / KP 8K: USB wired (0xFA93) supersedes idle 2.4G dongle (0xFA65)
+    if grouped.contains_key(&(VID_INPHIC, PID_IN10_WIRED)) {
+        grouped.remove(&(VID_INPHIC, PID_KP8K_DONGLE));
+    }
+    // 2. Edifier HECATE G5 Max: USB wired (0xA211) supersedes idle 2.4G dongle (0xA00B)
+    if grouped.contains_key(&(VID_HECATE, PID_G5MAX_WIRED)) {
+        grouped.remove(&(VID_HECATE, PID_G5MAX_WIRELESS));
+    }
+    // 3. SinoWealth K98PRO: USB/2.4G wired/dongle (0x019D) supersedes BT node (0x0040)
+    if grouped.contains_key(&(0x258A, 0x019D)) {
+        grouped.remove(&(0x258A, 0x0040));
+    }
+}
+
 /// Safe read-only battery & firmware telemetry probe.
 /// Never writes to SinoWealth (0x258A) or performs risky Feature Report writes.
 pub fn probe_vendor_telemetry(
     api: &HidApi,
+    pid: u16,
     control_path: Option<&str>,
     telemetry_path: Option<&str>,
     profile_id: &str,
@@ -442,13 +460,14 @@ pub fn probe_vendor_telemetry(
     match profile_id {
         "inphic_in10_8k" => {
             if let Some(tpath) = telemetry_path {
-                ensure_inphic_listener(tpath.to_string(), on_event.cloned());
+                ensure_inphic_listener(tpath.to_string(), pid, on_event.cloned());
             }
             let cached = get_cached_inphic_telemetry();
+            let is_wired = pid == PID_IN10_WIRED || protocol == "usb";
             if let Some(pct) = cached.battery_percent {
                 return VendorBatteryProbeResult {
                     battery_percent: Some(pct),
-                    charging: cached.charging,
+                    charging: cached.charging || is_wired,
                     battery_source: "hid-vendor".to_string(),
                     firmware_version: Some("KP8K-COL03".to_string()),
                     dynamic_name: cached.model_name,
@@ -456,8 +475,12 @@ pub fn probe_vendor_telemetry(
             }
             VendorBatteryProbeResult {
                 battery_percent: None,
-                charging: false,
-                battery_source: "unavailable".to_string(),
+                charging: cached.charging || is_wired,
+                battery_source: if is_wired {
+                    "wired".to_string()
+                } else {
+                    "unavailable".to_string()
+                },
                 firmware_version: Some("KP8K-COL03".to_string()),
                 dynamic_name: cached.model_name,
             }
@@ -609,6 +632,9 @@ pub fn aggregate_real_peripherals(
         }
     }
 
+    deduplicate_active_transports(&mut grouped);
+
+    let has_wired_k98 = grouped.contains_key(&(0x258A, 0x019D));
     let mut results: Vec<DiscoveredPeripheral> = Vec::new();
     let mut matched_bt_keys: Vec<String> = Vec::new();
 
@@ -649,13 +675,14 @@ pub fn aggregate_real_peripherals(
             );
             (
                 bm.battery_percent,
-                false,
+                bm.charging,
                 "windows-bt".to_string(),
                 Some("BT-PNP".to_string()),
             )
         } else {
             let probe = probe_vendor_telemetry(
                 api,
+                pid,
                 acc.vendor_control_path.as_deref(),
                 acc.telemetry_path.as_deref(),
                 profile_id,
@@ -756,6 +783,9 @@ pub fn aggregate_real_peripherals(
         if vid_str != "BT-PNP" && seen_bt_keys.iter().any(|k| k == &vp_key) {
             continue;
         }
+        if has_wired_k98 && vp_key == "0x258A:0x0040" {
+            continue;
+        }
         seen_bt_keys.push(vp_key);
 
         let category = fp
@@ -786,7 +816,7 @@ pub fn aggregate_real_peripherals(
             protocol: "bluetooth".to_string(),
             category,
             battery_percent: bt.battery_percent,
-            charging: false,
+            charging: bt.charging,
             battery_source: if bt.battery_percent.is_some() {
                 "windows-bt".to_string()
             } else {
@@ -952,6 +982,59 @@ mod tests {
     }
 
     #[test]
+    fn deduplicates_wired_mouse_over_idle_dongle_and_routes_fa93_channels() {
+        let mut grouped = HashMap::new();
+        grouped.insert(
+            (VID_INPHIC, PID_KP8K_DONGLE),
+            CompositeAccumulator {
+                vid: VID_INPHIC,
+                pid: PID_KP8K_DONGLE,
+                best_name: "Inphic KP 8K".to_string(),
+                best_manufacturer: "Inphic".to_string(),
+                best_path: String::new(),
+                best_interface: 2,
+                vendor_control_path: None,
+                telemetry_path: None,
+                led_path: None,
+                protocol: "2.4g".to_string(),
+                has_mouse_usage: true,
+                has_keyboard_usage: false,
+                has_audio_usage: false,
+            },
+        );
+        let mut wired = CompositeAccumulator {
+            vid: VID_INPHIC,
+            pid: PID_IN10_WIRED,
+            best_name: "Inphic IN10".to_string(),
+            best_manufacturer: "Inphic".to_string(),
+            best_path: String::new(),
+            best_interface: 2,
+            vendor_control_path: None,
+            telemetry_path: None,
+            led_path: None,
+            protocol: "usb".to_string(),
+            has_mouse_usage: true,
+            has_keyboard_usage: false,
+            has_audio_usage: false,
+        };
+        wired.record_channel_path(r"\\?\hid#vid_1d57&pid_fa93&mi_02&col03", 0x000A, 0x0000);
+        wired.record_channel_path(r"\\?\hid#vid_1d57&pid_fa93&mi_02&col04", 0xFF00, 0x0001);
+        grouped.insert((VID_INPHIC, PID_IN10_WIRED), wired);
+
+        deduplicate_active_transports(&mut grouped);
+        assert_eq!(grouped.len(), 1);
+        let kept = grouped.get(&(VID_INPHIC, PID_IN10_WIRED)).expect("FA93 kept");
+        assert_eq!(
+            kept.telemetry_path.as_deref(),
+            Some(r"\\?\hid#vid_1d57&pid_fa93&mi_02&col03")
+        );
+        assert_eq!(
+            kept.vendor_control_path.as_deref(),
+            Some(r"\\?\hid#vid_1d57&pid_fa93&mi_02&col04")
+        );
+    }
+
+    #[test]
     #[ignore = "Read-only live Windows hardware verification"]
     fn live_readonly_scan_smoke_test() {
         let bt = crate::win_battery::query_windows_bluetooth_devices();
@@ -960,12 +1043,13 @@ mod tests {
         println!("First scan found {} peripherals:", first.len());
         for d in &first {
             println!(
-                "  {} ({}:{}) proto={} cat={} bat={:?}% src={} fw={:?} ctrl={:?} tele={:?} led={:?}",
+                "  {} ({}:{}) proto={} cat={} chg={} bat={:?}% src={} fw={:?} ctrl={:?} tele={:?} led={:?}",
                 d.product_name,
                 d.vendor_id,
                 d.product_id,
                 d.protocol,
                 d.category,
+                d.charging,
                 d.battery_percent,
                 d.battery_source,
                 d.firmware_version,
@@ -974,13 +1058,13 @@ mod tests {
                 d.led_path
             );
         }
-        std::thread::sleep(std::time::Duration::from_millis(1800));
+        std::thread::sleep(std::time::Duration::from_millis(3200));
         let second = aggregate_real_peripherals(&api, &bt, None);
-        println!("After 1.8s passive listen:");
+        println!("After 3.2s passive listen:");
         for d in &second {
             println!(
-                "  {} ({}:{}) bat={:?}% src={} fw={:?}",
-                d.product_name, d.vendor_id, d.product_id, d.battery_percent, d.battery_source, d.firmware_version
+                "  {} ({}:{}) proto={} chg={} bat={:?}% src={} fw={:?}",
+                d.product_name, d.vendor_id, d.product_id, d.protocol, d.charging, d.battery_percent, d.battery_source, d.firmware_version
             );
         }
         assert!(!second.is_empty());

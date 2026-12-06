@@ -429,7 +429,11 @@ export default function App() {
       if (!detail) return;
       setDevices((prev) =>
         prev.map((dev) => {
-          if (dev.vendorId !== detail.vendor_id || dev.productId !== detail.product_id) {
+          const exactMatch =
+            dev.vendorId === detail.vendor_id && dev.productId === detail.product_id;
+          const inphicTransportSwitch =
+            detail.vendor_id === '0x1D57' && dev.vendorId === '0x1D57';
+          if (!exactMatch && !inphicTransportSwitch) {
             return dev;
           }
           return {
@@ -458,8 +462,22 @@ export default function App() {
     const interval = window.setInterval(() => {
       void refreshNativeBatteries().then((updates) => {
         if (updates.length === 0) return;
-        setDevices((prev) =>
-          prev.map((dev) => {
+        const incomingSig = updates
+          .map((u) => `${u.vendor_id}:${u.product_id}`)
+          .sort()
+          .join(',');
+        setDevices((prev) => {
+          const currentSig = prev
+            .map((d) => `${d.vendorId}:${d.productId}`)
+            .sort()
+            .join(',');
+          if (currentSig !== incomingSig) {
+            void scanNativeWindowsDevices().then((found) => {
+              if (found.length > 0) mergeScannedDevices(found);
+            });
+            return prev;
+          }
+          return prev.map((dev) => {
             const hit = updates.find(
               (u) =>
                 (u.vendor_id === dev.vendorId && u.product_id === dev.productId) ||
@@ -474,15 +492,15 @@ export default function App() {
               batterySource: hit.battery_percent !== null ? hit.battery_source : dev.batterySource,
               firmwareVersion: hit.firmware_version || dev.firmwareVersion,
             };
-          })
-        );
+          });
+        });
       });
     }, 15000);
     return () => {
       window.removeEventListener('lumen-telemetry', handleTelemetry);
       window.clearInterval(interval);
     };
-  }, []);
+  }, [mergeScannedDevices]);
 
   // Debounced auto-persist (450ms) so dragging sliders never blocks UI frames or disk I/O
   useEffect(() => {

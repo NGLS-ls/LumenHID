@@ -10,7 +10,12 @@ use std::time::Duration;
 
 pub const VID_INPHIC: u16 = 0x1D57;
 pub const PID_KP8K_DONGLE: u16 = 0xFA65;
+pub const PID_IN10_WIRED: u16 = 0xFA93;
 pub const MODEL_ID_IN10: u8 = 0x93;
+
+pub fn is_inphic_in10_pid(pid: u16) -> bool {
+    matches!(pid, PID_KP8K_DONGLE | PID_IN10_WIRED)
+}
 
 /// Strict write opcode allowlist (excludes 0x09 macro flash & unverified commands).
 const ALLOWED_WRITE_OPCODES: [u8; 4] = [0x04, 0x06, 0x07, 0x0C];
@@ -289,9 +294,10 @@ pub fn validate_inphic_write_preconditions(
     HardwareSafetyGuard::check_write_allowed(vid, pid, "inphic_in10_write")?;
 
     let lower = control_path.to_ascii_lowercase();
-    if !lower.contains("vid_1d57&pid_fa65") || !lower.contains("col04") {
+    let valid_usb_ids = lower.contains("vid_1d57&pid_fa65") || lower.contains("vid_1d57&pid_fa93");
+    if !valid_usb_ids || !lower.contains("col04") {
         return Err(format!(
-            "安全护栏拦截：Inphic 控制接口必须是 vid_1d57&pid_fa65 COL04，拒绝写入 {control_path}"
+            "安全护栏拦截：Inphic 控制接口必须是 vid_1d57&pid_fa65/pid_fa93 COL04，拒绝写入 {control_path}"
         ));
     }
 
@@ -346,13 +352,14 @@ fn write_frame_with_dual_ack(dev: &HidDevice, frame: &[u8; 64]) -> Result<(), St
 /// Applies validated DPI, LOD, MotionSync, Polling Rate, and Debounce settings to Inphic IN10 (`0x93`).
 pub fn apply_inphic_in10_config(
     api: &HidApi,
+    pid: u16,
     control_path: &str,
     config: &serde_json::Value,
 ) -> Result<Vec<u8>, String> {
     let cached = telemetry_daemon::get_cached_inphic_telemetry();
     validate_inphic_write_preconditions(
         VID_INPHIC,
-        PID_KP8K_DONGLE,
+        pid,
         control_path,
         cached.model_id,
     )?;
@@ -525,6 +532,15 @@ mod tests {
             VID_INPHIC,
             PID_KP8K_DONGLE,
             valid_path,
+            Some(0x93),
+        )
+        .is_ok());
+
+        let wired_path = r"\\?\hid#vid_1d57&pid_fa93&mi_02&col04#8&1234";
+        assert!(validate_inphic_write_preconditions(
+            VID_INPHIC,
+            PID_IN10_WIRED,
+            wired_path,
             Some(0x93),
         )
         .is_ok());

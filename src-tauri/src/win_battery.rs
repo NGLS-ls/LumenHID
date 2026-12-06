@@ -3,6 +3,68 @@
 //! Executes in <5ms without spawning PowerShell or external processes.
 
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const INFERRED_BT_CHARGE_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BtChargeTracker {
+    last_percent: Option<u8>,
+    inferred_charging_until_ms: u64,
+}
+
+static BT_CHARGE_TRACKERS: OnceLock<Mutex<HashMap<String, BtChargeTracker>>> = OnceLock::new();
+
+fn bt_charge_trackers() -> &'static Mutex<HashMap<String, BtChargeTracker>> {
+    BT_CHARGE_TRACKERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Detects BLE charging both from Windows native `DEVPKEY_Bluetooth_Battery_Charging` (`pid 3`)
+/// AND upward battery delta transitions (e.g. `39% -> 40%` on keyboards plugged into USB power-only in BT mode).
+pub(crate) fn infer_bt_charging_with_time(
+    map: &mut HashMap<String, BtChargeTracker>,
+    device_key: &str,
+    percent: Option<u8>,
+    native_charging: bool,
+    now_ms: u64,
+) -> bool {
+    let entry = map.entry(device_key.to_string()).or_default();
+    if native_charging {
+        if let Some(p) = percent {
+            entry.last_percent = Some(p);
+        }
+        entry.inferred_charging_until_ms = now_ms.saturating_add(INFERRED_BT_CHARGE_WINDOW_MS);
+        return true;
+    }
+
+    if let Some(cur) = percent {
+        if let Some(prev) = entry.last_percent {
+            if cur > prev && cur < 100 {
+                entry.inferred_charging_until_ms = now_ms.saturating_add(INFERRED_BT_CHARGE_WINDOW_MS);
+            } else if cur < prev || cur >= 100 {
+                entry.inferred_charging_until_ms = 0;
+            }
+        }
+        entry.last_percent = Some(cur);
+    }
+
+    entry.inferred_charging_until_ms > now_ms
+}
+
+fn resolve_bt_charging(device_key: &str, percent: Option<u8>, native_charging: bool) -> bool {
+    let Ok(mut map) = bt_charge_trackers().lock() else {
+        return native_charging;
+    };
+    infer_bt_charging_with_time(&mut map, device_key, percent, native_charging, now_epoch_ms())
+}
 
 #[derive(Debug, Clone)]
 pub struct WinBluetoothDeviceInfo {
@@ -10,6 +72,7 @@ pub struct WinBluetoothDeviceInfo {
     pub vendor_id: Option<u16>,
     pub product_id: Option<u16>,
     pub battery_percent: Option<u8>,
+    pub charging: bool,
     pub hardware_id: String,
     pub ble_mac: Option<String>,
 }
@@ -92,6 +155,7 @@ pub fn coalesce_bt_devices(devices: Vec<WinBluetoothDeviceInfo>) -> Vec<WinBluet
                 if existing.battery_percent.is_none() && dev.battery_percent.is_some() {
                     existing.battery_percent = dev.battery_percent;
                 }
+                existing.charging |= dev.charging;
                 if (is_generic_bt_service_name(&existing.name) || existing.name.is_empty())
                     && !is_generic_bt_service_name(&dev.name)
                     && !dev.name.is_empty()
@@ -128,7 +192,8 @@ fn find_hex_after_prefix(haystack: &str, prefix: &str) -> Option<u16> {
 #[cfg(target_os = "windows")]
 mod imp {
     use super::{
-        coalesce_bt_devices, extract_ble_mac, extract_vid_pid_from_hwid, WinBluetoothDeviceInfo,
+        coalesce_bt_devices, extract_ble_mac, extract_vid_pid_from_hwid, resolve_bt_charging,
+        WinBluetoothDeviceInfo,
     };
     use std::mem;
     use std::ptr;
@@ -162,6 +227,7 @@ mod imp {
     const INVALID_HANDLE_VALUE: isize = -1;
     const DEVPROP_TYPE_BYTE: u32 = 0x0000_0003;
     const DEVPROP_TYPE_UINT32: u32 = 0x0000_0007;
+    const DEVPROP_TYPE_BOOLEAN: u32 = 0x0000_0011;
 
     /// DEVPKEY_Bluetooth_Battery = {104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 2
     const DEVPKEY_BLUETOOTH_BATTERY: DevPropKey = DevPropKey {
@@ -172,6 +238,17 @@ mod imp {
             data4: [0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5],
         },
         pid: 2,
+    };
+
+    /// DEVPKEY_Bluetooth_Battery_Charging = {104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 3
+    const DEVPKEY_BLUETOOTH_BATTERY_CHARGING: DevPropKey = DevPropKey {
+        fmtid: Guid {
+            data1: 0x104E_A319,
+            data2: 0x6EE2,
+            data3: 0x4701,
+            data4: [0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5],
+        },
+        pid: 3,
     };
 
     /// DEVPKEY_Device_FriendlyName = {A45C254E-DF1C-4EFD-8020-67D146A850E0}, 14
@@ -354,6 +431,29 @@ mod imp {
         }
     }
 
+    unsafe fn read_battery_charging_property(dev_info: isize, dev_data: &SpDevinfoData) -> bool {
+        let mut prop_type: u32 = 0;
+        let mut required_size: u32 = 0;
+        let mut buf = [0u8; 4];
+        let ok = SetupDiGetDevicePropertyW(
+            dev_info,
+            dev_data,
+            &DEVPKEY_BLUETOOTH_BATTERY_CHARGING,
+            &mut prop_type,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut required_size,
+            0,
+        );
+        if ok == 0 || required_size == 0 {
+            return false;
+        }
+        matches!(
+            prop_type,
+            DEVPROP_TYPE_BOOLEAN | DEVPROP_TYPE_BYTE | DEVPROP_TYPE_UINT32
+        ) && buf[0] != 0
+    }
+
     pub fn query_windows_bluetooth_devices() -> Vec<WinBluetoothDeviceInfo> {
         let mut out = Vec::new();
         unsafe {
@@ -386,6 +486,7 @@ mod imp {
                 index += 1;
 
                 let battery = read_battery_property(dev_info, &dev_data);
+                let native_charging = read_battery_charging_property(dev_info, &dev_data);
                 let hwid = read_utf16_property(dev_info, &dev_data, &DEVPKEY_DEVICE_HARDWARE_IDS)
                     .unwrap_or_default();
                 let instance_id = read_instance_id(dev_info, &dev_data).unwrap_or_default();
@@ -411,17 +512,23 @@ mod imp {
                 let vendor_id = v1.or(v2);
                 let product_id = p1.or(p2);
                 let ble_mac = extract_ble_mac(&instance_id).or_else(|| extract_ble_mac(&hwid));
+                let hw_id_final = if instance_id.is_empty() {
+                    hwid
+                } else {
+                    instance_id
+                };
+                let track_key = ble_mac
+                    .clone()
+                    .unwrap_or_else(|| name.trim().to_ascii_lowercase());
+                let charging = resolve_bt_charging(&track_key, battery, native_charging);
 
                 out.push(WinBluetoothDeviceInfo {
                     name: name.trim().to_string(),
                     vendor_id,
                     product_id,
                     battery_percent: battery,
-                    hardware_id: if instance_id.is_empty() {
-                        hwid
-                    } else {
-                        instance_id
-                    },
+                    charging,
+                    hardware_id: hw_id_final,
                     ble_mac,
                 });
             }
@@ -499,6 +606,7 @@ mod tests {
                 vendor_id: None,
                 product_id: None,
                 battery_percent: Some(19),
+                charging: true,
                 hardware_id: r"BTHLE\DEV_FF0F00191294\B&20345D26&0&FF0F00191294".to_string(),
                 ble_mac: Some("FF0F00191294".to_string()),
             },
@@ -507,6 +615,7 @@ mod tests {
                 vendor_id: Some(0x258A),
                 product_id: Some(0x0040),
                 battery_percent: None,
+                charging: false,
                 hardware_id: r"BTHLEDEVICE\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&02258A_PID&0040_REV&0300_FF0F00191294".to_string(),
                 ble_mac: Some("FF0F00191294".to_string()),
             },
@@ -517,5 +626,21 @@ mod tests {
         assert_eq!(merged[0].vendor_id, Some(0x258A));
         assert_eq!(merged[0].product_id, Some(0x0040));
         assert_eq!(merged[0].battery_percent, Some(19));
+        assert!(merged[0].charging);
+    }
+
+    #[test]
+    fn infers_ble_charging_when_battery_percentage_rises() {
+        let mut map = HashMap::new();
+        let key = "FF0F00191294";
+        assert!(!infer_bt_charging_with_time(&mut map, key, Some(39), false, 1_000));
+        // Battery increased 39 -> 40 while firmware reports pid 3 = false
+        assert!(infer_bt_charging_with_time(&mut map, key, Some(40), false, 20_000));
+        // Still holds within 10-minute window
+        assert!(infer_bt_charging_with_time(&mut map, key, Some(40), false, 120_000));
+        // Drops -> unplugged
+        assert!(!infer_bt_charging_with_time(&mut map, key, Some(39), false, 130_000));
+        // Native Windows flag always returns true
+        assert!(infer_bt_charging_with_time(&mut map, key, Some(80), true, 140_000));
     }
 }

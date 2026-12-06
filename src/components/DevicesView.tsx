@@ -94,10 +94,13 @@ const CATEGORY_ACTION_LABEL: Record<DeviceCategory, string> = {
 
 function formatBatteryText(dev: PeripheralDevice): string {
   if (dev.batteryPercent !== null) {
+    if (dev.charging) {
+      return `电量 ${dev.batteryPercent}% (充电中 · ${BATTERY_SOURCE_LABELS[dev.batterySource]})`;
+    }
     return `电量 ${dev.batteryPercent}% (${BATTERY_SOURCE_LABELS[dev.batterySource]})`;
   }
   if (dev.batterySource === 'wired' || dev.activeProtocol === 'usb') {
-    return 'USB 有线供电';
+    return dev.charging ? 'USB 有线 · 充电中' : 'USB 有线供电';
   }
   return '暂未上报电量';
 }

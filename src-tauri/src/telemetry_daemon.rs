@@ -1,13 +1,14 @@
 //! Background telemetry listener daemon for passive HID devices (Inphic COL03 heartbeat/battery).
 
 use crate::protocols::inphic_in10::{
-    model_name_from_id, parse_col03_report, InphicTelemetryEvent, PID_KP8K_DONGLE, VID_INPHIC,
+    model_name_from_id, parse_col03_report, InphicTelemetryEvent, PID_IN10_WIRED,
+    PID_KP8K_DONGLE, VID_INPHIC,
 };
 use crate::protocols::TelemetryEvent;
 use hidapi::HidApi;
 use serde::{Deserialize, Serialize};
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +29,7 @@ static CACHE: OnceLock<Arc<RwLock<InphicTelemetryCache>>> = OnceLock::new();
 static CALLBACK: OnceLock<RwLock<Option<TelemetryCallback>>> = OnceLock::new();
 static LISTENER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_PATH: OnceLock<RwLock<String>> = OnceLock::new();
+static ACTIVE_PID: AtomicU16 = AtomicU16::new(PID_KP8K_DONGLE);
 
 fn cache_lock() -> &'static Arc<RwLock<InphicTelemetryCache>> {
     CACHE.get_or_init(|| Arc::new(RwLock::new(InphicTelemetryCache::default())))
@@ -103,9 +105,10 @@ fn dispatch_telemetry_to_callback(snapshot: &InphicTelemetryCache) {
         return;
     };
 
+    let active_pid = ACTIVE_PID.load(Ordering::Acquire);
     let payload = TelemetryEvent {
         vendor_id: format!("0x{:04X}", VID_INPHIC),
-        product_id: format!("0x{:04X}", PID_KP8K_DONGLE),
+        product_id: format!("0x{:04X}", active_pid),
         product_name: snapshot
             .model_name
             .clone()
@@ -126,15 +129,27 @@ fn dispatch_telemetry_to_callback(snapshot: &InphicTelemetryCache) {
 }
 
 /// Starts a single shared read-only background thread listening on Inphic COL03 (`UP=0x000A`).
-pub fn ensure_inphic_listener(col03_path: String, on_event: Option<TelemetryCallback>) {
+pub fn ensure_inphic_listener(col03_path: String, pid: u16, on_event: Option<TelemetryCallback>) {
     if let Some(cb) = on_event {
         if let Ok(mut guard) = callback_lock().write() {
             *guard = Some(cb);
         }
     }
 
+    let prev_pid = ACTIVE_PID.swap(pid, Ordering::AcqRel);
+    let mut path_changed = false;
     if let Ok(mut path_guard) = active_path_lock().write() {
-        *path_guard = col03_path;
+        if *path_guard != col03_path {
+            path_changed = !path_guard.is_empty();
+            *path_guard = col03_path;
+        }
+    }
+
+    if path_changed || prev_pid != pid {
+        if let Ok(mut guard) = cache_lock().write() {
+            guard.charging = pid == PID_IN10_WIRED;
+            guard.last_updated_ms = now_millis();
+        }
     }
 
     if LISTENER_STARTED.swap(true, Ordering::AcqRel) {

@@ -70,7 +70,7 @@ impl HardwareSafetyGuard {
 
         let allowed = matches!(
             (vid, pid),
-            (0x1D57, 0xFA65) | (0x35BB, 0xA00B) | (0x35BB, 0xA211)
+            (0x1D57, 0xFA65) | (0x1D57, 0xFA93) | (0x35BB, 0xA00B) | (0x35BB, 0xA211)
         ) || (op_lower.starts_with("motherboard_argb")
             && matches!(
                 (vid, pid),

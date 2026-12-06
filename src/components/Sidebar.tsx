@@ -134,7 +134,10 @@ export function Sidebar({
                 const isCharging =
                   dev.connected &&
                   dev.charging &&
-                  (dev.batteryPercent !== null || dev.batterySource !== 'wired');
+                  (dev.batteryPercent !== null ||
+                    dev.batterySource !== 'wired' ||
+                    dev.vendorId === '0x1D57' ||
+                    dev.vendorId === '0x35BB');
                 const fillPct = Math.max(4, Math.min(100, dev.batteryPercent ?? 100));
 
                 const rowClass = isCharging

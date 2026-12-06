@@ -118,7 +118,7 @@ fn dispatch_mouse_blocking(config: serde_json::Value) -> HidDispatchResult {
         hid_protocol::build_feature_report(hid_protocol::CMD_SET_POLLING_RATE, &payload);
 
     let is_inphic = vid == protocols::inphic_in10::VID_INPHIC
-        && pid == protocols::inphic_in10::PID_KP8K_DONGLE;
+        && protocols::inphic_in10::is_inphic_in10_pid(pid);
     let preview_bytes = if is_inphic {
         protocols::inphic_in10::build_dpi_frame_from_config(&config)
             .map(|f| f.to_vec())
@@ -198,7 +198,7 @@ fn dispatch_mouse_blocking(config: serde_json::Value) -> HidDispatchResult {
             }
         };
 
-        return match protocols::inphic_in10::apply_inphic_in10_config(&api, cpath, &config) {
+        return match protocols::inphic_in10::apply_inphic_in10_config(&api, pid, cpath, &config) {
             Ok(bytes) => HidDispatchResult {
                 dispatched_to_hardware: true,
                 report_bytes: bytes,

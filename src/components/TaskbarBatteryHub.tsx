@@ -146,8 +146,21 @@ export function TaskbarBatteryHub() {
     setRefreshing(true);
     const updates = await refreshNativeBatteries();
     if (updates.length > 0) {
+      const incomingSig = updates
+        .map((u) => `${u.vendor_id}:${u.product_id}`)
+        .sort()
+        .join(',');
+      let needsFullRescan = false;
       setDevices((prev) => {
         if (prev.length === 0) return prev;
+        const currentSig = prev
+          .map((d) => `${d.vendorId}:${d.productId}`)
+          .sort()
+          .join(',');
+        if (currentSig !== incomingSig) {
+          needsFullRescan = true;
+          return prev;
+        }
         return prev.map((dev) => {
           const hit = updates.find(
             (u) =>
@@ -166,6 +179,10 @@ export function TaskbarBatteryHub() {
           };
         });
       });
+      if (needsFullRescan) {
+        const found = await scanNativeWindowsDevices();
+        if (found.length > 0) setDevices(found);
+      }
     }
     setUpdatedAt(formatNowHm());
     setRefreshing(false);
@@ -200,7 +217,11 @@ export function TaskbarBatteryHub() {
       if (!detail) return;
       setDevices((prev) =>
         prev.map((dev) => {
-          if (dev.vendorId !== detail.vendor_id || dev.productId !== detail.product_id) {
+          const exactMatch =
+            dev.vendorId === detail.vendor_id && dev.productId === detail.product_id;
+          const inphicTransportSwitch =
+            detail.vendor_id === '0x1D57' && dev.vendorId === '0x1D57';
+          if (!exactMatch && !inphicTransportSwitch) {
             return dev;
           }
           return {
