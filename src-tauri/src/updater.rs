@@ -1,4 +1,5 @@
-//! GitHub Releases online update checker, SHA256 verifier, and atomic Windows portable EXE swapper.
+//! Online update checker (RelayHub default, GitHub Releases preserved), SHA256 verifier,
+//! and atomic Windows portable EXE swapper.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,8 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
+pub const DEFAULT_UPDATE_PROVIDER: &str = "relayhub";
+pub const DEFAULT_RELAYHUB_BASE_URL: &str = "https://sz.nglsls.site/ae/dashbord";
+pub const DEFAULT_RELAYHUB_APP_SLUG: &str = "lumenhid";
+pub const DEFAULT_RELAYHUB_CHANNEL: &str = "stable";
+pub const DEFAULT_RELAYHUB_ALLOWED_HOST: &str = "sz.nglsls.site";
 pub const DEFAULT_GITHUB_REPO: &str = "NGLS-ls/LumenHID";
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_INSTALLER_BYTES: u64 = 500 * 1024 * 1024;
 
 static CRYPTO_INIT: Once = Once::new();
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
@@ -25,8 +32,21 @@ impl Drop for UpdateBusyGuard {
 
 pub type ProgressCallback = Arc<dyn Fn(UpdateProgress) + Send + Sync>;
 
+fn default_update_provider() -> String {
+    DEFAULT_UPDATE_PROVIDER.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct UpdaterConfigFile {
+    #[serde(default = "default_update_provider")]
+    provider: String,
+    #[serde(default)]
+    relayhub_base_url: Option<String>,
+    #[serde(default)]
+    relayhub_app_slug: Option<String>,
+    #[serde(default)]
+    relayhub_channel: Option<String>,
+    #[serde(default)]
     repo: String,
     #[serde(default)]
     github_token: Option<String>,
@@ -35,6 +55,10 @@ struct UpdaterConfigFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdaterSettingsView {
     pub current_version: String,
+    pub provider: String,
+    pub relayhub_base_url: String,
+    pub relayhub_app_slug: String,
+    pub relayhub_channel: String,
     pub repo: String,
     pub has_token: bool,
 }
@@ -45,6 +69,10 @@ pub struct UpdateCheckResult {
     pub latest_version: Option<String>,
     pub tag_name: Option<String>,
     pub has_update: bool,
+    #[serde(default = "default_update_provider")]
+    pub provider: String,
+    #[serde(default)]
+    pub status: String,
     pub repo: String,
     pub has_token: bool,
     pub release_title: Option<String>,
@@ -57,8 +85,57 @@ pub struct UpdateCheckResult {
     pub api_asset_url: Option<String>,
     pub checksum_url: Option<String>,
     pub checksum_api_url: Option<String>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
     pub auth_required: bool,
     pub detail: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct RelayHubAsset {
+    pub filename: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub install_mode: String,
+    #[serde(default)]
+    pub download_url: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct RelayHubUpdateResponse {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub has_update: bool,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub latest_version: String,
+    #[serde(default)]
+    pub tag_name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub release_notes: String,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub sha256sums_url: String,
+    #[serde(default)]
+    pub matched_asset: Option<RelayHubAsset>,
+    #[serde(default)]
+    pub assets: Vec<RelayHubAsset>,
+    #[serde(default)]
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +176,65 @@ pub struct GitHubRelease {
     pub draft: bool,
     #[serde(default)]
     pub assets: Vec<GitHubReleaseAsset>,
+}
+
+/// Validates an updater provider identifier (`relayhub` or `github`).
+pub fn normalize_provider(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "github" => "github".to_string(),
+        _ => "relayhub".to_string(),
+    }
+}
+
+/// Validates that a URL uses HTTPS, carries no userinfo, and strictly matches `allowed_host`.
+pub fn is_allowed_https_host(raw_url: &str, allowed_host: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case(allowed_host))
+}
+
+/// Validates a RelayHub download/API URL against the pinned RelayHub host.
+pub fn is_allowed_relayhub_url(raw_url: &str) -> bool {
+    is_allowed_https_host(raw_url, DEFAULT_RELAYHUB_ALLOWED_HOST)
+}
+
+/// Validates a RelayHub app slug (`[a-z0-9][a-z0-9_-]*`).
+pub fn validate_relayhub_slug(raw: &str) -> Result<String, String> {
+    let slug = raw.trim().to_ascii_lowercase();
+    if slug.is_empty()
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        || slug.starts_with('-')
+        || slug.starts_with('_')
+    {
+        return Err("RelayHub 应用标识无效，仅支持小写字母、数字、- 和 _".to_string());
+    }
+    Ok(slug)
+}
+
+/// Validates a RelayHub release channel.
+pub fn normalize_channel(raw: &str) -> String {
+    let ch = raw.trim().to_ascii_lowercase();
+    match ch.as_str() {
+        "beta" | "nightly" | "stable" => ch,
+        _ => DEFAULT_RELAYHUB_CHANNEL.to_string(),
+    }
+}
+
+/// Extracts URL host cleanly for external link validation.
+pub fn is_allowed_external_link(raw_url: &str) -> bool {
+    is_allowed_https_host(raw_url, DEFAULT_RELAYHUB_ALLOWED_HOST)
+        || is_allowed_https_host(raw_url, "github.com")
 }
 
 /// Validates a `owner/repo` slug strictly to avoid URL injection or path traversal.
@@ -239,12 +375,47 @@ fn updater_config_path(data_dir: &Path) -> PathBuf {
     data_dir.join("updater.json")
 }
 
-fn load_effective_config(data_dir: &Path) -> (String, Option<String>) {
+#[derive(Debug, Clone)]
+struct EffectiveUpdaterConfig {
+    provider: String,
+    relayhub_base_url: String,
+    relayhub_app_slug: String,
+    relayhub_channel: String,
+    repo: String,
+    github_token: Option<String>,
+}
+
+fn load_effective_config_full(data_dir: &Path) -> EffectiveUpdaterConfig {
     let cfg_path = updater_config_path(data_dir);
     let parsed = fs::read_to_string(&cfg_path)
         .ok()
         .and_then(|s| serde_json::from_str::<UpdaterConfigFile>(&s).ok())
         .unwrap_or_default();
+
+    let provider = std::env::var("LUMENHID_UPDATE_PROVIDER")
+        .ok()
+        .map(|p| normalize_provider(&p))
+        .unwrap_or_else(|| normalize_provider(&parsed.provider));
+
+    let relayhub_base_url = parsed
+        .relayhub_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| is_allowed_relayhub_url(u))
+        .map(|u| u.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| DEFAULT_RELAYHUB_BASE_URL.to_string());
+
+    let relayhub_app_slug = parsed
+        .relayhub_app_slug
+        .as_deref()
+        .and_then(|s| validate_relayhub_slug(s).ok())
+        .unwrap_or_else(|| DEFAULT_RELAYHUB_APP_SLUG.to_string());
+
+    let relayhub_channel = parsed
+        .relayhub_channel
+        .as_deref()
+        .map(normalize_channel)
+        .unwrap_or_else(|| DEFAULT_RELAYHUB_CHANNEL.to_string());
 
     let repo = validate_repo_slug(&parsed.repo)
         .unwrap_or_else(|_| DEFAULT_GITHUB_REPO.to_string());
@@ -254,22 +425,33 @@ fn load_effective_config(data_dir: &Path) -> (String, Option<String>) {
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
 
-    let token = saved_token.or_else(|| {
+    let github_token = saved_token.or_else(|| {
         std::env::var("LUMENHID_GITHUB_TOKEN")
             .ok()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
     });
 
-    (repo, token)
+    EffectiveUpdaterConfig {
+        provider,
+        relayhub_base_url,
+        relayhub_app_slug,
+        relayhub_channel,
+        repo,
+        github_token,
+    }
 }
 
 pub fn get_updater_settings(data_dir: &Path) -> UpdaterSettingsView {
-    let (repo, token) = load_effective_config(data_dir);
+    let cfg = load_effective_config_full(data_dir);
     UpdaterSettingsView {
         current_version: CURRENT_APP_VERSION.to_string(),
-        repo,
-        has_token: token.is_some(),
+        provider: cfg.provider,
+        relayhub_base_url: cfg.relayhub_base_url,
+        relayhub_app_slug: cfg.relayhub_app_slug,
+        relayhub_channel: cfg.relayhub_channel,
+        repo: cfg.repo,
+        has_token: cfg.github_token.is_some(),
     }
 }
 
@@ -279,12 +461,59 @@ pub fn save_updater_settings(
     github_token: Option<String>,
     clear_token: bool,
 ) -> Result<UpdaterSettingsView, String> {
-    let valid_repo = validate_repo_slug(repo)?;
+    save_updater_settings_full(data_dir, None, None, None, None, Some(repo), github_token, clear_token)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_updater_settings_full(
+    data_dir: &Path,
+    provider: Option<&str>,
+    relayhub_base_url: Option<&str>,
+    relayhub_app_slug: Option<&str>,
+    relayhub_channel: Option<&str>,
+    repo: Option<&str>,
+    github_token: Option<String>,
+    clear_token: bool,
+) -> Result<UpdaterSettingsView, String> {
     let cfg_path = updater_config_path(data_dir);
-    let existing_token = fs::read_to_string(&cfg_path)
+    let existing = fs::read_to_string(&cfg_path)
         .ok()
         .and_then(|s| serde_json::from_str::<UpdaterConfigFile>(&s).ok())
-        .and_then(|c| c.github_token)
+        .unwrap_or_default();
+
+    let next_provider = provider
+        .map(normalize_provider)
+        .unwrap_or_else(|| normalize_provider(&existing.provider));
+
+    let next_base = match relayhub_base_url {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if !is_allowed_relayhub_url(trimmed) {
+                return Err("RelayHub 地址必须为受信任域名下的 HTTPS URL".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        _ => existing.relayhub_base_url,
+    };
+
+    let next_slug = match relayhub_app_slug {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_relayhub_slug(raw)?),
+        _ => existing.relayhub_app_slug,
+    };
+
+    let next_channel = match relayhub_channel {
+        Some(raw) if !raw.trim().is_empty() => Some(normalize_channel(raw)),
+        _ => existing.relayhub_channel,
+    };
+
+    let valid_repo = match repo {
+        Some(r) if !r.trim().is_empty() => validate_repo_slug(r)?,
+        _ => validate_repo_slug(&existing.repo)
+            .unwrap_or_else(|_| DEFAULT_GITHUB_REPO.to_string()),
+    };
+
+    let existing_token = existing
+        .github_token
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
 
@@ -302,6 +531,10 @@ pub fn save_updater_settings(
     };
 
     let file_cfg = UpdaterConfigFile {
+        provider: next_provider,
+        relayhub_base_url: next_base,
+        relayhub_app_slug: next_slug,
+        relayhub_channel: next_channel,
         repo: valid_repo,
         github_token: next_token,
     };
@@ -383,8 +616,317 @@ fn apply_github_api_headers(
     r
 }
 
+pub fn select_relayhub_asset(resp: &RelayHubUpdateResponse) -> Option<&RelayHubAsset> {
+    if let Some(m) = resp.matched_asset.as_ref() {
+        if !m.filename.trim().is_empty() && !m.download_url.trim().is_empty() {
+            return Some(m);
+        }
+    }
+    resp.assets
+        .iter()
+        .find(|a| a.filename.eq_ignore_ascii_case("lumenhid.exe"))
+        .or_else(|| {
+            resp.assets.iter().find(|a| {
+                let lower = a.filename.to_ascii_lowercase();
+                lower.ends_with(".exe") && !lower.contains("setup") && !lower.contains("installer")
+            })
+        })
+        .or_else(|| {
+            resp.assets
+                .iter()
+                .find(|a| a.filename.to_ascii_lowercase().ends_with(".exe"))
+        })
+}
+
+pub fn parse_relayhub_update_response(
+    resp: &RelayHubUpdateResponse,
+    current_version: &str,
+    base_url: &str,
+    repo: &str,
+    has_token: bool,
+) -> UpdateCheckResult {
+    let portal_url = Some(base_url.trim_end_matches('/').to_string());
+    let server_status = resp.status.trim().to_ascii_lowercase();
+
+    match server_status.as_str() {
+        "auth_required" => {
+            return UpdateCheckResult {
+                current_version: current_version.to_string(),
+                latest_version: None,
+                tag_name: None,
+                has_update: false,
+                provider: "relayhub".to_string(),
+                status: "auth_required".to_string(),
+                repo: repo.to_string(),
+                has_token,
+                release_title: None,
+                release_notes: None,
+                release_url: portal_url,
+                published_at: None,
+                asset_name: None,
+                asset_size: None,
+                download_url: None,
+                api_asset_url: None,
+                checksum_url: None,
+                checksum_api_url: None,
+                expected_sha256: None,
+                auth_required: true,
+                detail: if resp.error.trim().is_empty() {
+                    "更新源需要鉴权访问（401/403）".to_string()
+                } else {
+                    resp.error.clone()
+                },
+            };
+        }
+        "no_release" => {
+            return UpdateCheckResult {
+                current_version: current_version.to_string(),
+                latest_version: None,
+                tag_name: None,
+                has_update: false,
+                provider: "relayhub".to_string(),
+                status: "no_release".to_string(),
+                repo: repo.to_string(),
+                has_token,
+                release_title: None,
+                release_notes: None,
+                release_url: portal_url,
+                published_at: None,
+                asset_name: None,
+                asset_size: None,
+                download_url: None,
+                api_asset_url: None,
+                checksum_url: None,
+                checksum_api_url: None,
+                expected_sha256: None,
+                auth_required: false,
+                detail: "当前频道暂无已发布的正式版本".to_string(),
+            };
+        }
+        "error" => {
+            return UpdateCheckResult {
+                current_version: current_version.to_string(),
+                latest_version: None,
+                tag_name: None,
+                has_update: false,
+                provider: "relayhub".to_string(),
+                status: "error".to_string(),
+                repo: repo.to_string(),
+                has_token,
+                release_title: None,
+                release_notes: None,
+                release_url: portal_url,
+                published_at: None,
+                asset_name: None,
+                asset_size: None,
+                download_url: None,
+                api_asset_url: None,
+                checksum_url: None,
+                checksum_api_url: None,
+                expected_sha256: None,
+                auth_required: false,
+                detail: if resp.error.trim().is_empty() {
+                    "检查更新失败".to_string()
+                } else {
+                    resp.error.clone()
+                },
+            };
+        }
+        _ => {}
+    }
+
+    let latest_clean = resp
+        .latest_version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let tag_name = if !resp.tag_name.trim().is_empty() {
+        resp.tag_name.trim().to_string()
+    } else if !latest_clean.is_empty() {
+        format!("v{latest_clean}")
+    } else {
+        String::new()
+    };
+
+    let has_update = !latest_clean.is_empty()
+        && server_status != "up_to_date"
+        && is_newer_version(current_version, &latest_clean);
+
+    if !has_update {
+        return UpdateCheckResult {
+            current_version: current_version.to_string(),
+            latest_version: (!latest_clean.is_empty()).then_some(latest_clean.clone()),
+            tag_name: (!tag_name.is_empty()).then_some(tag_name.clone()),
+            has_update: false,
+            provider: "relayhub".to_string(),
+            status: if latest_clean.is_empty() {
+                "error".to_string()
+            } else {
+                "up_to_date".to_string()
+            },
+            repo: repo.to_string(),
+            has_token,
+            release_title: None,
+            release_notes: None,
+            release_url: portal_url,
+            published_at: (!resp.published_at.trim().is_empty()).then_some(resp.published_at.clone()),
+            asset_name: None,
+            asset_size: None,
+            download_url: None,
+            api_asset_url: None,
+            checksum_url: None,
+            checksum_api_url: None,
+            expected_sha256: None,
+            auth_required: false,
+            detail: if latest_clean.is_empty() {
+                "更新服务未返回有效版本号".to_string()
+            } else {
+                format!("当前已是最新版本 v{current_version}（远端最新 v{latest_clean}）")
+            },
+        };
+    }
+
+    let asset = select_relayhub_asset(resp);
+    let sha_url = (!resp.sha256sums_url.trim().is_empty()).then_some(resp.sha256sums_url.clone());
+    let detail = if let Some(a) = asset {
+        format!(
+            "发现新版本 v{latest_clean}（{}，{:.1} MB），点击即可安全校验并自动升级",
+            a.filename,
+            a.size_bytes as f64 / (1024.0 * 1024.0)
+        )
+    } else {
+        format!("发现新版本 v{latest_clean}，但暂未匹配到 Windows 便携版 .exe 安装包")
+    };
+
+    UpdateCheckResult {
+        current_version: current_version.to_string(),
+        latest_version: Some(latest_clean),
+        tag_name: (!tag_name.is_empty()).then_some(tag_name),
+        has_update: true,
+        provider: "relayhub".to_string(),
+        status: "update_available".to_string(),
+        repo: repo.to_string(),
+        has_token,
+        release_title: (!resp.title.trim().is_empty()).then_some(resp.title.clone()),
+        release_notes: (!resp.release_notes.trim().is_empty()).then_some(resp.release_notes.clone()),
+        release_url: portal_url,
+        published_at: (!resp.published_at.trim().is_empty()).then_some(resp.published_at.clone()),
+        asset_name: asset.map(|a| a.filename.clone()),
+        asset_size: asset.map(|a| a.size_bytes),
+        download_url: asset.map(|a| a.download_url.clone()),
+        api_asset_url: None,
+        checksum_url: sha_url,
+        checksum_api_url: None,
+        expected_sha256: asset
+            .map(|a| a.sha256.trim().to_ascii_lowercase())
+            .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit())),
+        auth_required: false,
+        detail,
+    }
+}
+
+async fn check_for_update_relayhub(
+    cfg: &EffectiveUpdaterConfig,
+) -> Result<UpdateCheckResult, String> {
+    let base = cfg.relayhub_base_url.trim_end_matches('/');
+    let url = format!(
+        "{base}/api/v1/updates/{}/latest?current_version={CURRENT_APP_VERSION}&channel={}&platform=windows&arch=amd64&install_mode=portable",
+        cfg.relayhub_app_slug, cfg.relayhub_channel
+    );
+    if !is_allowed_relayhub_url(&url) {
+        return Err("RelayHub 更新地址未通过 HTTPS 域名白名单校验".to_string());
+    }
+
+    let client = build_http_client(Duration::from_secs(25))?;
+    let resp = send_get_with_retry(
+        || client.get(&url).header("Accept", "application/json"),
+        "请求 RelayHub 更新检查失败",
+    )
+    .await?;
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Ok(UpdateCheckResult {
+            current_version: CURRENT_APP_VERSION.to_string(),
+            latest_version: None,
+            tag_name: None,
+            has_update: false,
+            provider: "relayhub".to_string(),
+            status: "auth_required".to_string(),
+            repo: cfg.repo.clone(),
+            has_token: cfg.github_token.is_some(),
+            release_title: None,
+            release_notes: None,
+            release_url: Some(base.to_string()),
+            published_at: None,
+            asset_name: None,
+            asset_size: None,
+            download_url: None,
+            api_asset_url: None,
+            checksum_url: None,
+            checksum_api_url: None,
+            expected_sha256: None,
+            auth_required: true,
+            detail: format!("更新源需要鉴权访问（HTTP {status}）"),
+        });
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(UpdateCheckResult {
+            current_version: CURRENT_APP_VERSION.to_string(),
+            latest_version: None,
+            tag_name: None,
+            has_update: false,
+            provider: "relayhub".to_string(),
+            status: "no_release".to_string(),
+            repo: cfg.repo.clone(),
+            has_token: cfg.github_token.is_some(),
+            release_title: None,
+            release_notes: None,
+            release_url: Some(base.to_string()),
+            published_at: None,
+            asset_name: None,
+            asset_size: None,
+            download_url: None,
+            api_asset_url: None,
+            checksum_url: None,
+            checksum_api_url: None,
+            expected_sha256: None,
+            auth_required: false,
+            detail: "RelayHub 尚未登记或发布该应用的正式版本".to_string(),
+        });
+    }
+    if !status.is_success() {
+        return Err(format!("RelayHub 更新服务返回异常状态（HTTP {status}）"));
+    }
+
+    let parsed = resp
+        .json::<RelayHubUpdateResponse>()
+        .await
+        .map_err(|e| format!("解析 RelayHub 更新响应失败: {}", format_error_chain(&e)))?;
+
+    Ok(parse_relayhub_update_response(
+        &parsed,
+        CURRENT_APP_VERSION,
+        base,
+        &cfg.repo,
+        cfg.github_token.is_some(),
+    ))
+}
+
 pub async fn check_for_update(data_dir: &Path) -> Result<UpdateCheckResult, String> {
-    let (repo, token) = load_effective_config(data_dir);
+    let cfg = load_effective_config_full(data_dir);
+    if cfg.provider == "github" {
+        return check_for_update_github(&cfg.repo, cfg.github_token).await;
+    }
+    check_for_update_relayhub(&cfg).await
+}
+
+/// Preserved GitHub Releases update checker (hidden from frontend UI by default).
+pub async fn check_for_update_github(
+    repo: &str,
+    token: Option<String>,
+) -> Result<UpdateCheckResult, String> {
+    let repo = validate_repo_slug(repo)?;
     let client = build_http_client(Duration::from_secs(25))?;
 
     let latest_url = format!("https://api.github.com/repos/{repo}/releases/latest");
@@ -428,6 +970,8 @@ pub async fn check_for_update(data_dir: &Path) -> Result<UpdateCheckResult, Stri
                 latest_version: None,
                 tag_name: None,
                 has_update: false,
+                provider: "github".to_string(),
+                status: "auth_required".to_string(),
                 repo,
                 has_token: token.is_some(),
                 release_title: None,
@@ -440,6 +984,7 @@ pub async fn check_for_update(data_dir: &Path) -> Result<UpdateCheckResult, Stri
                 api_asset_url: None,
                 checksum_url: None,
                 checksum_api_url: None,
+                expected_sha256: None,
                 auth_required: true,
                 detail: "未检测到公开 Release；若仓库为私有，请在更新设置中填入 GitHub Token，或先推送 v* 标签发布 Release"
                     .to_string(),
@@ -454,6 +999,8 @@ pub async fn check_for_update(data_dir: &Path) -> Result<UpdateCheckResult, Stri
             latest_version: None,
             tag_name: None,
             has_update: false,
+            provider: "github".to_string(),
+            status: "auth_required".to_string(),
             repo,
             has_token: token.is_some(),
             release_title: None,
@@ -466,6 +1013,7 @@ pub async fn check_for_update(data_dir: &Path) -> Result<UpdateCheckResult, Stri
             api_asset_url: None,
             checksum_url: None,
             checksum_api_url: None,
+            expected_sha256: None,
             auth_required: true,
             detail: "GitHub 接口拒绝访问或需要鉴权（401/403），请在更新设置中配置有效的 GitHub Token"
                 .to_string(),
@@ -480,6 +1028,8 @@ pub async fn check_for_update(data_dir: &Path) -> Result<UpdateCheckResult, Stri
             latest_version: None,
             tag_name: None,
             has_update: false,
+            provider: "github".to_string(),
+            status: "no_release".to_string(),
             repo,
             has_token: token.is_some(),
             release_title: None,
@@ -492,6 +1042,7 @@ pub async fn check_for_update(data_dir: &Path) -> Result<UpdateCheckResult, Stri
             api_asset_url: None,
             checksum_url: None,
             checksum_api_url: None,
+            expected_sha256: None,
             auth_required: token.is_none(),
             detail: "仓库暂无已发布的正式 Release（请先在 GitHub 推送 v* 标签或创建 Release）"
                 .to_string(),
@@ -523,6 +1074,12 @@ pub async fn check_for_update(data_dir: &Path) -> Result<UpdateCheckResult, Stri
         latest_version: Some(latest_clean),
         tag_name: Some(release.tag_name),
         has_update,
+        provider: "github".to_string(),
+        status: if has_update {
+            "update_available".to_string()
+        } else {
+            "up_to_date".to_string()
+        },
         repo,
         has_token: token.is_some(),
         release_title: release.name,
@@ -535,6 +1092,7 @@ pub async fn check_for_update(data_dir: &Path) -> Result<UpdateCheckResult, Stri
         api_asset_url: exe_asset.map(|a| a.url.clone()),
         checksum_url: sha_asset.map(|a| a.browser_download_url.clone()),
         checksum_api_url: sha_asset.map(|a| a.url.clone()),
+        expected_sha256: None,
         auth_required: false,
         detail,
     })
@@ -684,8 +1242,48 @@ pub async fn download_and_apply_update(
             .unwrap_or("latest"),
     );
 
-    let (_, token) = load_effective_config(data_dir);
+    let is_github = update.provider.eq_ignore_ascii_case("github");
+    let cfg = load_effective_config_full(data_dir);
+    let token = if is_github {
+        cfg.github_token.clone()
+    } else {
+        None
+    };
+
+    if !is_github {
+        if !is_allowed_relayhub_url(download_url) {
+            return Err("安全护栏拦截：下载地址不在受信任的 RelayHub 域名白名单内".to_string());
+        }
+        let Some(sums_url) = update
+            .checksum_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Err("安全护栏拦截：缺少 SHA256SUMS.txt 校验清单地址（Fail-Closed 中止）".to_string());
+        };
+        if !is_allowed_relayhub_url(sums_url) {
+            return Err("安全护栏拦截：校验清单地址不在受信任的 RelayHub 域名白名单内".to_string());
+        }
+    }
+
     let client = build_http_client(Duration::from_secs(300))?;
+
+    // For RelayHub, verify SHA256SUMS.txt before downloading payload (Fail-Closed).
+    let relayhub_expected_sha: Option<String> = if !is_github {
+        let sums_url = update.checksum_url.as_deref().unwrap();
+        let sums_text = download_text_asset(&client, None, None, sums_url).await?;
+        let expected = parse_sha256_for_asset(&sums_text, &asset_name).ok_or_else(|| {
+            format!("SHA256SUMS.txt 中缺少 {asset_name} 的校验值（Fail-Closed 中止）")
+        })?;
+        if let Some(meta_sha) = update.expected_sha256.as_deref() {
+            if !meta_sha.eq_ignore_ascii_case(&expected) {
+                return Err("发布元数据 SHA256 与 SHA256SUMS.txt 不一致（Fail-Closed 中止）".to_string());
+            }
+        }
+        Some(expected)
+    } else {
+        None
+    };
 
     let updates_dir = data_dir.join("updates");
     fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新暂存目录失败: {e}"))?;
@@ -695,6 +1293,7 @@ pub async fn download_and_apply_update(
         let _ = fs::remove_file(&part_path);
     }
 
+    let source_label = if is_github { "GitHub" } else { "RelayHub" };
     emit_progress(
         &progress_cb,
         UpdateProgress {
@@ -702,28 +1301,35 @@ pub async fn download_and_apply_update(
             downloaded_bytes: 0,
             total_bytes: update.asset_size,
             percent: 0,
-            message: format!("正在从 GitHub 拉取 {asset_name}..."),
+            message: format!("正在从 {source_label} 拉取 {asset_name}..."),
         },
     );
 
-    let req = match (token.as_deref(), update.api_asset_url.as_deref()) {
-        (Some(t), Some(api)) => client
-            .get(api)
-            .bearer_auth(t)
-            .header("Accept", "application/octet-stream")
-            .header("X-GitHub-Api-Version", "2022-11-28"),
-        _ => client.get(download_url),
+    let req = if is_github {
+        match (token.as_deref(), update.api_asset_url.as_deref()) {
+            (Some(t), Some(api)) => client
+                .get(api)
+                .bearer_auth(t)
+                .header("Accept", "application/octet-stream")
+                .header("X-GitHub-Api-Version", "2022-11-28"),
+            _ => client.get(download_url),
+        }
+    } else {
+        client.get(download_url)
     };
 
     let mut resp = req
         .send()
         .await
-        .map_err(|e| format!("连接 GitHub 下载资产失败: {}", format_error_chain(&e)))?;
+        .map_err(|e| format!("连接 {source_label} 下载资产失败: {}", format_error_chain(&e)))?;
     if !resp.status().is_success() {
         return Err(format!("下载新版本返回 HTTP {}", resp.status()));
     }
 
     let total_bytes = resp.content_length().or(update.asset_size);
+    if total_bytes.is_some_and(|t| t > MAX_INSTALLER_BYTES) {
+        return Err("更新包体积超过安全上限（500 MB），已中止升级".to_string());
+    }
     let mut part_file =
         fs::File::create(&part_path).map_err(|e| format!("创建下载缓存文件失败: {e}"))?;
 
@@ -734,10 +1340,15 @@ pub async fn download_and_apply_update(
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > MAX_INSTALLER_BYTES {
+                    drop(part_file);
+                    let _ = fs::remove_file(&part_path);
+                    return Err("更新包下载体积超过安全上限（500 MB），已中止升级".to_string());
+                }
                 part_file
                     .write_all(&chunk)
                     .map_err(|e| format!("写入更新包缓存失败: {e}"))?;
-                downloaded = downloaded.saturating_add(chunk.len() as u64);
 
                 let pct = match total_bytes {
                     Some(total) if total > 0 => ((downloaded.saturating_mul(100)) / total).min(99) as u8,
@@ -807,7 +1418,15 @@ pub async fn download_and_apply_update(
         }
     }
 
-    if let Some(checksum_browser_url) = update.checksum_url.as_deref() {
+    if let Some(expected_hash) = relayhub_expected_sha {
+        let actual_hash = compute_sha256_hex(&part_path)?;
+        if actual_hash != expected_hash {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!(
+                "SHA256 校验不匹配！预期 {expected_hash}，实际 {actual_hash}，已删除损坏安装包"
+            ));
+        }
+    } else if let Some(checksum_browser_url) = update.checksum_url.as_deref() {
         let sums_text = download_text_asset(
             &client,
             token.as_deref(),
@@ -1026,6 +1645,95 @@ mod tests {
         let cleared = save_updater_settings(&tmp, "NGLS-ls/LumenHID", None, true).unwrap();
         assert_eq!(cleared.repo, "NGLS-ls/LumenHID");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enforces_relayhub_https_domain_allowlist() {
+        assert!(is_allowed_relayhub_url(
+            "https://sz.nglsls.site/ae/dashbord/api/v1/updates/lumenhid/latest"
+        ));
+        assert!(!is_allowed_relayhub_url(
+            "http://sz.nglsls.site/ae/dashbord/api/v1/updates/lumenhid/latest"
+        ));
+        assert!(!is_allowed_relayhub_url(
+            "https://user:pass@sz.nglsls.site/ae/dashbord/dl/a.exe"
+        ));
+        assert!(!is_allowed_relayhub_url(
+            "https://sz.nglsls.site.evil.com/ae/dashbord/dl/a.exe"
+        ));
+        assert!(!is_allowed_relayhub_url("https://github.com/a/b.exe"));
+
+        assert!(is_allowed_external_link("https://sz.nglsls.site/ae/dashbord"));
+        assert!(is_allowed_external_link("https://github.com/NGLS-ls/LumenHID/releases"));
+        assert!(!is_allowed_external_link("https://evil.com/x"));
+    }
+
+    #[test]
+    fn parses_relayhub_update_statuses_explicitly() {
+        let base = "https://sz.nglsls.site/ae/dashbord";
+        let sha = "a".repeat(64);
+
+        let avail = RelayHubUpdateResponse {
+            status: "update_available".to_string(),
+            has_update: true,
+            channel: "stable".to_string(),
+            latest_version: "2.0.0".to_string(),
+            tag_name: "v2.0.0".to_string(),
+            title: "LumenHID v2.0.0".to_string(),
+            release_notes: "notes".to_string(),
+            published_at: "2026-12-20T00:00:00Z".to_string(),
+            sha256sums_url: format!("{base}/api/v1/updates/lumenhid/2.0.0/SHA256SUMS.txt"),
+            matched_asset: Some(RelayHubAsset {
+                filename: "LumenHID.exe".to_string(),
+                size_bytes: 12_345_678,
+                sha256: sha.clone(),
+                platform: "windows".to_string(),
+                arch: "amd64".to_string(),
+                install_mode: "portable".to_string(),
+                download_url: format!("{base}/dl/apps/lumenhid/2.0.0/LumenHID.exe"),
+            }),
+            assets: vec![],
+            error: String::new(),
+        };
+        let r = parse_relayhub_update_response(&avail, "1.4.4", base, DEFAULT_GITHUB_REPO, false);
+        assert_eq!(r.provider, "relayhub");
+        assert_eq!(r.status, "update_available");
+        assert!(r.has_update);
+        assert_eq!(r.expected_sha256.as_deref(), Some(sha.as_str()));
+
+        for (st, expected_auth) in [
+            ("auth_required", true),
+            ("no_release", false),
+            ("error", false),
+        ] {
+            let resp = RelayHubUpdateResponse {
+                status: st.to_string(),
+                has_update: false,
+                channel: "stable".to_string(),
+                latest_version: String::new(),
+                tag_name: String::new(),
+                title: String::new(),
+                release_notes: String::new(),
+                published_at: String::new(),
+                sha256sums_url: String::new(),
+                matched_asset: None,
+                assets: vec![],
+                error: "err".to_string(),
+            };
+            let parsed = parse_relayhub_update_response(&resp, "1.4.4", base, DEFAULT_GITHUB_REPO, false);
+            assert_eq!(parsed.status, st);
+            assert!(!parsed.has_update);
+            assert_eq!(parsed.auth_required, expected_auth);
+        }
+
+        let tmp = std::env::temp_dir().join(format!("lumenhid_provider_default_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let st = get_updater_settings(&tmp);
+        assert_eq!(st.provider, "relayhub");
+        assert_eq!(st.relayhub_base_url, DEFAULT_RELAYHUB_BASE_URL);
+        assert_eq!(st.relayhub_app_slug, DEFAULT_RELAYHUB_APP_SLUG);
         let _ = fs::remove_dir_all(&tmp);
     }
 

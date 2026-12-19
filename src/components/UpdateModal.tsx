@@ -49,6 +49,10 @@ function formatDate(iso: string | null | undefined): string {
   });
 }
 
+// GitHub updater backend is preserved in src-tauri/src/updater.rs and deviceBridge.ts;
+// hide legacy GitHub configuration UI in the frontend while defaulting to RelayHub.
+const SHOW_GITHUB_UPDATER_UI = false;
+
 export function UpdateModal({
   open,
   onClose,
@@ -87,6 +91,15 @@ export function UpdateModal({
   const hasUpdate = Boolean(updateInfo?.has_update);
   const canDownload = hasUpdate && Boolean(updateInfo?.download_url);
   const hasToken = Boolean(updateInfo?.has_token ?? settings?.has_token);
+  const isUpToDate =
+    !hasUpdate &&
+    Boolean(updateInfo) &&
+    !updateInfo?.auth_required &&
+    (updateInfo?.status ? updateInfo.status === 'up_to_date' : Boolean(updateInfo?.latest_version));
+  const isRelayHub = (updateInfo?.provider ?? settings?.provider ?? 'relayhub') !== 'github';
+  const sourceLabel = isRelayHub
+    ? 'RelayHub'
+    : updateInfo?.repo ?? settings?.repo ?? 'NGLS-ls/LumenHID';
 
   const handleSaveRepoConfig = async () => {
     setSavingSettings(true);
@@ -126,7 +139,7 @@ export function UpdateModal({
                 在线检查与版本升级
               </h2>
               <p className="text-[11px] text-[#84909D]">
-                当前版本 v{currentVersion} · 源仓库 {updateInfo?.repo ?? settings?.repo ?? 'NGLS-ls/LumenHID'}
+                当前版本 v{currentVersion} · 更新源 {sourceLabel}
               </p>
             </div>
           </div>
@@ -155,12 +168,12 @@ export function UpdateModal({
             <div className="flex items-center justify-between gap-2 font-medium">
               <span>
                 {checking
-                  ? '正在连接 GitHub Releases 检查最新版本...'
+                  ? '正在连接 RelayHub 检查最新版本...'
                   : hasUpdate && latestVersion
                   ? `发现新版本：v${currentVersion} → v${latestVersion}`
-                  : updateInfo?.detail ?? '点击下方按钮检查 GitHub Releases 最新版本。'}
+                  : updateInfo?.detail ?? '点击下方按钮检查最新版本。'}
               </span>
-              {!checking && !hasUpdate && updateInfo && !updateInfo.auth_required && (
+              {!checking && isUpToDate && (
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-[#1D7A5F]" />
               )}
             </div>
@@ -230,7 +243,8 @@ export function UpdateModal({
             </div>
           )}
 
-          {/* Repo & Private Token Config */}
+          {/* Repo & Private Token Config (GitHub backend preserved, hidden in frontend) */}
+          {SHOW_GITHUB_UPDATER_UI && (
           <div className="rounded-xl border border-[#E5E9EE]">
             <button
               type="button"
@@ -301,6 +315,7 @@ export function UpdateModal({
               </div>
             )}
           </div>
+          )}
         </div>
 
         {/* Footer Actions */}
@@ -316,14 +331,14 @@ export function UpdateModal({
               <span>{checking ? '检查中...' : '重新检查'}</span>
             </button>
 
-            {updateInfo?.release_url && (
+            {updateInfo?.release_url && (isRelayHub || SHOW_GITHUB_UPDATER_UI) && (
               <button
                 type="button"
                 onClick={() => onOpenReleaseUrl(updateInfo.release_url!)}
                 className="inline-flex items-center gap-1 rounded-lg border border-[#E5E9EE] bg-white px-3 py-2 text-xs font-medium text-[#586370] hover:bg-[#F0F3F6] hover:text-[#181C20]"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                <span>Release 页</span>
+                <span>{isRelayHub ? '下载页' : 'Release 页'}</span>
               </button>
             )}
           </div>

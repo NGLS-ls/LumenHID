@@ -717,13 +717,26 @@ async fn get_updater_settings() -> Result<updater::UpdaterSettingsView, String> 
 
 #[tauri::command]
 async fn save_updater_settings(
-    repo: String,
+    provider: Option<String>,
+    relayhub_base_url: Option<String>,
+    relayhub_app_slug: Option<String>,
+    relayhub_channel: Option<String>,
+    repo: Option<String>,
     github_token: Option<String>,
-    clear_token: bool,
+    clear_token: Option<bool>,
 ) -> Result<updater::UpdaterSettingsView, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let dir = portable_data_dir()?;
-        updater::save_updater_settings(&dir, &repo, github_token, clear_token)
+        updater::save_updater_settings_full(
+            &dir,
+            provider.as_deref(),
+            relayhub_base_url.as_deref(),
+            relayhub_app_slug.as_deref(),
+            relayhub_channel.as_deref(),
+            repo.as_deref(),
+            github_token,
+            clear_token.unwrap_or(false),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -774,8 +787,8 @@ async fn download_and_apply_update(
 #[tauri::command]
 async fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim().to_string();
-    if !trimmed.starts_with("https://github.com/") {
-        return Err("安全护栏拦截：仅允许打开 https://github.com/ 链接".to_string());
+    if !updater::is_allowed_external_link(&trimmed) {
+        return Err("安全护栏拦截：仅允许打开受信任的 RelayHub 或 GitHub HTTPS 链接".to_string());
     }
     #[cfg(windows)]
     {

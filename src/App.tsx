@@ -191,6 +191,7 @@ export default function App() {
   const [updatingApp, setUpdatingApp] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const updateCheckSeqRef = useRef(0);
   const saveTimerRef = useRef<number | null>(null);
 
   const showNotice = useCallback((msg: string) => {
@@ -283,9 +284,13 @@ export default function App() {
       }
       return;
     }
+    const seq = ++updateCheckSeqRef.current;
     setCheckingUpdate(true);
-    setUpdateError(null);
+    if (!silent) {
+      setUpdateError(null);
+    }
     const res = await checkAppUpdate();
+    if (seq !== updateCheckSeqRef.current) return;
     setCheckingUpdate(false);
     if (res.ok) {
       setUpdateInfo(res.data);
@@ -293,9 +298,9 @@ export default function App() {
         showNotice(res.data.detail);
       }
     } else {
-      setUpdateInfo((prev) => (prev?.auth_required ? null : prev));
-      setUpdateError(res.error);
       if (!silent) {
+        setUpdateInfo((prev) => (prev?.auth_required ? null : prev));
+        setUpdateError(res.error);
         showNotice(res.error);
       }
     }
@@ -309,7 +314,9 @@ export default function App() {
     void getUpdaterSettings().then((st) => {
       if (st) setUpdaterSettings(st);
     });
-    void handleCheckUpdate(true);
+    const silentCheckTimer = window.setTimeout(() => {
+      void handleCheckUpdate(true);
+    }, 1200);
 
     const onUpdateProgress = (ev: Event) => {
       const detail = (ev as CustomEvent<UpdateProgressPayload>).detail;
@@ -357,6 +364,7 @@ export default function App() {
     });
 
     return () => {
+      window.clearTimeout(silentCheckTimer);
       window.removeEventListener('lumen-update-progress', onUpdateProgress);
       window.removeEventListener('lumen-hub-settings', onHubSettings);
       window.removeEventListener('lumen-hub-navigate', onHubNavigate);
@@ -394,7 +402,7 @@ export default function App() {
     if (res.ok) {
       setUpdaterSettings(res.data);
       setUpdateError(null);
-      showNotice('已保存 GitHub 更新源设置');
+      showNotice('已保存更新源设置');
       return true;
     }
     setUpdateError(res.error);

@@ -669,6 +669,10 @@ export class AudioPreviewEngine {
 
 export interface UpdaterSettingsView {
   current_version: string;
+  provider?: 'relayhub' | 'github' | string;
+  relayhub_base_url?: string;
+  relayhub_app_slug?: string;
+  relayhub_channel?: string;
   repo: string;
   has_token: boolean;
 }
@@ -678,6 +682,8 @@ export interface UpdateCheckResult {
   latest_version: string | null;
   tag_name: string | null;
   has_update: boolean;
+  provider?: 'relayhub' | 'github' | string;
+  status?: 'up_to_date' | 'update_available' | 'no_release' | 'auth_required' | 'error' | string;
   repo: string;
   has_token: boolean;
   release_title: string | null;
@@ -690,6 +696,7 @@ export interface UpdateCheckResult {
   api_asset_url: string | null;
   checksum_url: string | null;
   checksum_api_url: string | null;
+  expected_sha256?: string | null;
   auth_required: boolean;
   detail: string;
 }
@@ -716,9 +723,19 @@ export async function getUpdaterSettings(): Promise<UpdaterSettingsView | null> 
 export async function saveUpdaterSettings(
   repo: string,
   githubToken: string | null,
-  clearToken: boolean
+  clearToken: boolean,
+  options?: {
+    provider?: 'relayhub' | 'github';
+    relayhubBaseUrl?: string;
+    relayhubAppSlug?: string;
+    relayhubChannel?: string;
+  }
 ): Promise<{ ok: true; data: UpdaterSettingsView } | { ok: false; error: string }> {
   return invokeNativeResult<UpdaterSettingsView>('save_updater_settings', {
+    provider: options?.provider ?? null,
+    relayhubBaseUrl: options?.relayhubBaseUrl ?? null,
+    relayhubAppSlug: options?.relayhubAppSlug ?? null,
+    relayhubChannel: options?.relayhubChannel ?? null,
     repo,
     githubToken,
     clearToken,
