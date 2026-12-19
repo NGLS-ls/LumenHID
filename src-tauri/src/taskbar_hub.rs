@@ -433,6 +433,7 @@ mod win_api {
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOACTIVATE: u32 = 0x0010;
+    const SW_RESTORE: i32 = 9;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     #[repr(C)]
@@ -457,6 +458,9 @@ mod win_api {
             cy: i32,
             u_flags: u32,
         ) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -528,6 +532,20 @@ mod win_api {
         }
     }
 
+    pub fn activate_window(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, 5); // SW_SHOW
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
     pub fn sync_autostart_registry(enabled: bool) {
         let Ok(exe) = std::env::current_exe() else {
             return;
@@ -572,6 +590,8 @@ mod win_api {
     }
 
     pub fn promote_topmost_no_activate(_hwnd: isize) {}
+
+    pub fn activate_window(_hwnd: isize) {}
 
     pub fn sync_autostart_registry(_enabled: bool) {}
 }
@@ -1029,6 +1049,10 @@ pub fn show_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.unminimize();
         let _ = main_win.show();
+        #[cfg(windows)]
+        if let Ok(hwnd) = main_win.hwnd() {
+            win_api::activate_window(hwnd.0 as isize);
+        }
         let _ = main_win.set_focus();
         Ok(())
     } else {

@@ -43,6 +43,7 @@ import {
   getTaskbarHubSettings,
   getThxStatus,
   getUpdaterSettings,
+  invokeNativeCommand,
   isTauriRuntime,
   listAudioSources,
   loadSavedProfile,
@@ -345,6 +346,16 @@ export default function App() {
     window.addEventListener('lumen-update-progress', onUpdateProgress);
     window.addEventListener('lumen-hub-settings', onHubSettings);
     window.addEventListener('lumen-hub-navigate', onHubNavigate);
+
+    // Handle cold-start deep-link flags (e.g. LumenHID.exe --open-device <id> --category <cat>)
+    void invokeNativeCommand<{ deviceId: string; category: PeripheralDevice['category'] } | null>(
+      'consume_pending_navigate'
+    ).then((pending) => {
+      if (pending) {
+        window.dispatchEvent(new CustomEvent('lumen-hub-navigate', { detail: pending }));
+      }
+    });
+
     return () => {
       window.removeEventListener('lumen-update-progress', onUpdateProgress);
       window.removeEventListener('lumen-hub-settings', onHubSettings);

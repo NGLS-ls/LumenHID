@@ -1,6 +1,6 @@
 [package]
 name = "lumen-hid"
-version = "1.0.0"
+version = "1.4.4"
 description = "LumenHID — Minimalist Multi-Protocol Peripheral Driver (2.4G / Bluetooth / USB)"
 authors = ["LumenHID Engineering"]
 edition = "2021"

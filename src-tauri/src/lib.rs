@@ -1,4 +1,5 @@
 mod audio_reactive;
+pub mod control_ipc;
 mod hid_protocol;
 mod keyboard_engine;
 mod native_taskbar_strip;
@@ -234,6 +235,11 @@ async fn get_portable_config_path() -> Result<String, String> {
 #[tauri::command]
 async fn save_portable_profile(payload: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&payload) {
+            if let Some(devs) = parsed.get("devices") {
+                control_ipc::update_cached_devices_json(devs.clone());
+            }
+        }
         let path = portable_data_dir()?.join("profile.json");
         fs::write(&path, payload).map_err(|e| e.to_string())?;
         Ok(path.to_string_lossy().to_string())
@@ -1086,6 +1092,11 @@ async fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn consume_pending_navigate() -> Result<Option<control_ipc::PendingNavigate>, String> {
+    Ok(control_ipc::take_pending_navigate())
+}
+
+#[tauri::command]
 async fn exit_application(app: tauri::AppHandle) -> Result<(), String> {
     taskbar_hub::request_full_exit(&app);
     Ok(())
@@ -1093,16 +1104,36 @@ async fn exit_application(app: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let opts = control_ipc::parse_args(std::env::args().skip(1));
+    run_with_options(opts);
+}
+
+pub fn run_with_options(opts: control_ipc::LaunchOptions) {
+    if let Some(dev_id) = opts.open_device_id.clone() {
+        let category = opts.open_category.clone().unwrap_or_else(|| "mouse".to_string());
+        control_ipc::set_pending_navigate(dev_id, category);
+    }
+    let start_minimized = opts.minimized && opts.open_device_id.is_none();
+
     let app = tauri::Builder::default()
         .on_menu_event(|app, event| {
             taskbar_hub::handle_tray_menu_event(app, event.id().as_ref());
         })
-        .setup(|app| {
+        .setup(move |app| {
+            // Start local single-instance Named Pipe IPC server for external launchers (e.g. NodeLane Island)
+            control_ipc::start_server(app.handle().clone());
+
             // Ensure the Windows taskbar & titlebar icon is always mounted at runtime as well as in PE resources
             if let (Some(window), Some(icon)) =
                 (app.get_webview_window("main"), app.default_window_icon())
             {
                 let _ = window.set_icon(icon.clone());
+            }
+
+            if start_minimized {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.hide();
+                }
             }
 
             if let Some(main_win) = app.get_webview_window("main") {
@@ -1192,6 +1223,7 @@ pub fn run() {
             set_taskbar_hub_expanded,
             update_tray_battery_summary,
             open_device_from_hub,
+            consume_pending_navigate,
             show_main_window,
             exit_application,
         ])
@@ -1200,6 +1232,7 @@ pub fn run() {
 
     app.run(|_app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            control_ipc::stop_server();
             native_taskbar_strip::stop();
             protocols::keyboard_rgb::shutdown();
             keyboard_engine::shutdown();
