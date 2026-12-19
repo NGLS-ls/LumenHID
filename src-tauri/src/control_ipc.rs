@@ -360,32 +360,41 @@ mod win_pipe {
     pub fn spawn_server(app: AppHandle) {
         SERVER_STOP.store(false, Ordering::Release);
         let pipe_name = to_wide(CONTROL_PIPE_NAME);
+        let create_instance = move || unsafe {
+            CreateNamedPipeW(
+                pipe_name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE
+                    | PIPE_READMODE_BYTE
+                    | PIPE_WAIT
+                    | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                8192,
+                0,
+                ptr::null(),
+            )
+        };
         let _ = thread::Builder::new()
             .name("lumen-control-ipc".to_string())
             .spawn(move || {
+                let mut current = create_instance();
                 while !SERVER_STOP.load(Ordering::Acquire) {
-                    let handle = unsafe {
-                        CreateNamedPipeW(
-                            pipe_name.as_ptr(),
-                            PIPE_ACCESS_DUPLEX,
-                            PIPE_TYPE_BYTE
-                                | PIPE_READMODE_BYTE
-                                | PIPE_WAIT
-                                | PIPE_REJECT_REMOTE_CLIENTS,
-                            PIPE_UNLIMITED_INSTANCES,
-                            65536,
-                            8192,
-                            0,
-                            ptr::null(),
-                        )
-                    };
-                    if handle == INVALID_HANDLE_VALUE {
+                    if current == INVALID_HANDLE_VALUE {
                         thread::sleep(Duration::from_millis(250));
+                        current = create_instance();
                         continue;
                     }
-
+                    let handle = current;
                     let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) != 0 }
                         || unsafe { GetLastError() == ERROR_PIPE_CONNECTED };
+                    // Immediately prepare the next listening instance so consecutive clients
+                    // never hit ERROR_FILE_NOT_FOUND between Disconnect and CreateNamedPipeW.
+                    current = if SERVER_STOP.load(Ordering::Acquire) {
+                        INVALID_HANDLE_VALUE
+                    } else {
+                        create_instance()
+                    };
                     if !connected || SERVER_STOP.load(Ordering::Acquire) {
                         unsafe {
                             let _ = CloseHandle(handle as *mut core::ffi::c_void);
@@ -452,6 +461,11 @@ mod win_pipe {
                     unsafe {
                         let _ = DisconnectNamedPipe(handle);
                         let _ = CloseHandle(handle as *mut core::ffi::c_void);
+                    }
+                }
+                if current != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        let _ = CloseHandle(current as *mut core::ffi::c_void);
                     }
                 }
             });
